@@ -20,7 +20,9 @@
  * along with Tiny-Drone-Controller. If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include "app_common.h" 
+#include "app_common.h"
+#include "web_ota.h"
+#include <math.h>
 #include "wifi_task.h"  
 
 #include "joystick.h" 
@@ -56,7 +58,8 @@
 #define LCD_V_RES 240
  
 #define LCD_BUF_NUM     3
-#define LCD_BUF_LINES   64
+/* The JPEG decoder outputs at most 16 lines per block. */
+#define LCD_BUF_LINES   32
 
 #define LCD_TEST_SCREEN_COUNT       3
 #define LCD_TEST_HOOK_LENGTH        24
@@ -65,7 +68,7 @@
 #define FONT_W     8
 #define FONT_H     16 
  
-#define LCD_JOY_STICK_RAW_TEXT_Y     (28)
+#define LCD_JOY_STICK_RAW_TEXT_Y     (LCD_V_RES - FONT_H)
 #define LCD_STATUS_TEXT_Y            (0)
 #define LCD_YAW_LOCK_TEXT_X          (0)
 #define LCD_CAREFREE_TEXT_X          (LCD_H_RES - 8 * FONT_W)
@@ -207,6 +210,8 @@ void _sys_unlock(void)
     xSemaphoreGive(_mux);  
 } 
 
+static volatile bool lcd_ready;
+static volatile bool settings_lcd_ready;
 static volatile uint8_t system_state = S_DISCONNECTED; 
 static CRTPPacket drone_packet;
 
@@ -215,6 +220,8 @@ static volatile bool yaw_locked = true;
 static volatile bool video_frame_received = false;
 static volatile TickType_t last_video_frame_tick = 0;
 static volatile uint32_t last_video_pipeline_ms = 0;
+static volatile uint32_t lcd_video_frames_done = 0;
+static volatile uint32_t video_display_fps_x10 = 0;
 
 #define VIDEO_FRAME_ACTIVE_TIMEOUT_MS  500
 
@@ -543,7 +550,7 @@ const uint8_t font16_table [] =
     0x20,0x5A,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,/*"~",94*/
 };
 
-#define LCD_TEXT_SLOT_NUM  6
+#define LCD_TEXT_SLOT_NUM  8
 
 typedef struct
 {
@@ -725,6 +732,7 @@ static bool lcd_color_trans_done(esp_lcd_panel_io_handle_t panel_io,
     {
         if (msg.frame_end)
         {
+            ++lcd_video_frames_done;
             last_video_pipeline_ms =
                 (uint32_t)((xTaskGetTickCountFromISR() -
                             msg.frame_start_tick) * portTICK_PERIOD_MS);
@@ -784,6 +792,47 @@ static void lcd_draw_vertical_line(uint16_t x,
                                    uint16_t color)
 {
     lcd_queue_solid_rect(x, y, thickness, length, color);
+}
+
+/* The screen coordinates follow the same 180-degree setting as LCD text. */
+static void lcd_unlock_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color)
+{
+    if (sys_cfg.rotation == ROTATION_180)
+    {
+        x = LCD_H_RES - x - w;
+        y = LCD_V_RES - y - h;
+    }
+    lcd_queue_solid_rect(x, y, w, h, color);
+}
+
+static void lcd_draw_unlock_guide(void)
+{
+    const uint16_t white = 0xFFFF;
+
+    lcd_fill_screen(0x0000);
+    lcd_set_text_pos(92, 32, "Unlock controller");
+    lcd_set_text_pos(40, 166, "Left stick");
+    lcd_set_text_pos(196, 166, "Right stick");
+    lcd_set_text_pos(48, 194, "Move both sticks outward");
+
+    /* Draw the stick gates, neutral positions, and outward arrows. */
+    for (unsigned stick = 0; stick < 2; ++stick)
+    {
+        const int x = stick == 0 ? 80 : 240;
+        const int tip = x + (stick == 0 ? -55 : 55);
+        const int back = stick == 0 ? 1 : -1;
+        lcd_unlock_rect(x - 30, 80, 60, 2, white);
+        lcd_unlock_rect(x - 30, 138, 60, 2, white);
+        lcd_unlock_rect(x - 30, 80, 2, 60, white);
+        lcd_unlock_rect(x + 28, 80, 2, 60, white);
+        lcd_unlock_rect(x - 8, 102, 16, 16, white);
+        lcd_unlock_rect(stick == 0 ? tip : x, 108, 56, 4, white);
+        for (int step = 0; step < 12; ++step)
+        {
+            const int head_x = tip + step * back;
+            lcd_unlock_rect(head_x, 110 - step, 3, 2 * step + 1, white);
+        }
+    }
 }
 
 static void lcd_draw_test_pattern(uint8_t screen_index)
@@ -960,7 +1009,7 @@ wifi scan started
 #define VIDEO_PORT         5000
 #define MAX_PACKET_SIZE    1400
 
-#define JPEG_MAX_SIZE      (16 * 1024)
+#define JPEG_MAX_SIZE      (32 * 1024)
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1034,17 +1083,16 @@ static esp_err_t jpeg_decode_to_lcd(
         return ESP_ERR_INVALID_SIZE;
     }
  
+    const int row_bytes = info.width * sizeof(uint16_t);
+    const int lcd_buf_bytes = LCD_BUF_LINES * row_bytes;
     int outbuf_len = 0;
-
     ret = jpeg_dec_get_outbuf_len(jpeg_dec, &outbuf_len);
-
-    if ((ret != JPEG_ERR_OK) ||
-        (outbuf_len <= 0))
+    if (ret != JPEG_ERR_OK || outbuf_len <= 0 ||
+        outbuf_len > lcd_buf_bytes || outbuf_len % row_bytes != 0)
     {
-        printf("get_outbuf ret:%d\r\n", ret);
-        
+        ESP_LOGE(TAG, "Invalid JPEG block capacity: ret=%d size=%d", ret, outbuf_len);
         jpeg_dec_close(jpeg_dec);
-        return ESP_FAIL;
+        return ESP_ERR_INVALID_SIZE;
     }
 
     uint8_t *block_buf = jpeg_calloc_align(outbuf_len, 16); 
@@ -1086,14 +1134,14 @@ static esp_err_t jpeg_decode_to_lcd(
     {
         snprintf(frame_text, sizeof(frame_text), "Waiting for unlocking");
     }
-    else if (last_video_pipeline_ms > 0)
-    {
-        snprintf(frame_text, sizeof(frame_text), "frame:%lums",
-                 (unsigned long)last_video_pipeline_ms);
-    }
     else
     {
-        snprintf(frame_text, sizeof(frame_text), "frame:--ms");
+        const uint32_t fps = video_display_fps_x10;
+        if (fps > 0)
+            snprintf(frame_text, sizeof(frame_text), "FPS: %lu.%lu",
+                     (unsigned long)(fps / 10), (unsigned long)(fps % 10));
+        else
+            snprintf(frame_text, sizeof(frame_text), "FPS: --");
     }
 
     char battery_text[16] = {0};
@@ -1128,12 +1176,18 @@ static esp_err_t jpeg_decode_to_lcd(
     const bool show_carefree =
         frame_sys_state == S_FREE_CONTROL && sys_cfg.carefree;
 
+    const uint8_t flip_flags = camera_flip_current();
+    const bool flip_enabled = (flip_flags & CAMERA_FLIP_ENABLED) != 0;
+    const bool flip_horizontal = flip_enabled && (flip_flags & CAMERA_FLIP_HORIZONTAL);
+    const bool flip_vertical = flip_enabled && (flip_flags & CAMERA_FLIP_VERTICAL);
     int current_y = 0;
+    int stripe_y = 0;
+    int stripe_lines = 0;
+    uint8_t *fb = NULL;
 
     for (int i = 0; i < process_count; i++)
     {
         ret = jpeg_dec_process(jpeg_dec, &io);
-
         if (ret != JPEG_ERR_OK)
         {
             ESP_LOGE(TAG, "JPEG block decode failed: ret=%d, block=%d/%d",
@@ -1142,13 +1196,11 @@ static esp_err_t jpeg_decode_to_lcd(
             break;
         }
 
-        int block_lines = io.out_size / (info.width * 2);
-
-        const size_t lcd_buf_size = LCD_H_RES * LCD_BUF_LINES * sizeof(uint16_t);
-        if (io.out_size <= 0 ||
-            (size_t)io.out_size > lcd_buf_size ||
-            block_lines <= 0 ||
-            current_y + block_lines > LCD_V_RES)
+        const int block_lines = io.out_size / row_bytes;
+        if (io.out_size <= 0 || io.out_size > outbuf_len ||
+            io.out_size % row_bytes != 0 ||
+            current_y + block_lines > info.height ||
+            stripe_lines + block_lines > LCD_BUF_LINES)
         {
             ESP_LOGE(TAG, "Invalid JPEG block: size=%d, lines=%d, y=%d",
                      io.out_size, block_lines, current_y);
@@ -1156,20 +1208,69 @@ static esp_err_t jpeg_decode_to_lcd(
             break;
         }
 
-        //printf("block lines:%d\r\n", block_lines);
- 
-        uint8_t *fb = lcd_get_free_buffer();
-        memcpy(fb, block_buf, io.out_size);
-
-        if (current_y < FONT_H && current_y + block_lines > 0)
+        if (fb == NULL)
         {
-            lcd_set_text_osd(fb, info.width, block_lines,
-                             current_y, 0, 0, frame_text);
+            fb = lcd_get_free_buffer();
+            stripe_y = current_y;
+        }
+
+        /* For vertical flip, assemble each stripe from its bottom end. */
+        const int dst_line = flip_vertical ?
+            LCD_BUF_LINES - stripe_lines - block_lines : stripe_lines;
+        uint8_t *dest = fb + dst_line * row_bytes;
+        if (!flip_horizontal && !flip_vertical)
+        {
+            memcpy(dest, block_buf, io.out_size);
+        }
+        else
+        {
+            for (int row = 0; row < block_lines; ++row)
+            {
+                const int source_row = flip_vertical ? block_lines - 1 - row : row;
+                const uint8_t *source = block_buf + source_row * row_bytes;
+                uint8_t *dest_row = dest + row * row_bytes;
+                if (!flip_horizontal)
+                {
+                    memcpy(dest_row, source, row_bytes);
+                    continue;
+                }
+
+                const uint16_t *source_pixels = (const uint16_t *)source;
+                uint16_t *dest_pixels = (uint16_t *)dest_row;
+                for (int x = 0; x < info.width; ++x)
+                    dest_pixels[x] = source_pixels[info.width - 1 - x];
+            }
+        }
+
+        stripe_lines += block_lines;
+        current_y += block_lines;
+        const bool last_block = i + 1 == process_count;
+        if (!last_block && (LCD_BUF_LINES - stripe_lines) * row_bytes >= outbuf_len)
+            continue;
+
+        if (last_block && current_y != info.height)
+        {
+            decode_result = ESP_ERR_INVALID_SIZE;
+            break;
+        }
+
+        /* The DMA queue owns the base pointer, even for the short final stripe. */
+        if (flip_vertical && stripe_lines != LCD_BUF_LINES)
+        {
+            memmove(fb, fb + (LCD_BUF_LINES - stripe_lines) * row_bytes,
+                    stripe_lines * row_bytes);
+        }
+        const int display_y = flip_vertical ? info.height - current_y : stripe_y;
+
+        if (display_y < FONT_H && display_y + stripe_lines > 0)
+        {
+            lcd_set_text_osd(fb, info.width, stripe_lines,
+                             display_y, 0, 0, frame_text);
         }
 
         const bool overlaps_bottom_osd =
-            current_y < LCD_FLIGHT_MODE_TEXT_Y + FONT_H &&
-            current_y + block_lines > LCD_FLIGHT_MODE_TEXT_Y;
+            display_y < LCD_FLIGHT_MODE_TEXT_Y + FONT_H &&
+            display_y + stripe_lines > LCD_FLIGHT_MODE_TEXT_Y;
 
         if (overlaps_bottom_osd)
         {
@@ -1177,8 +1278,8 @@ static esp_err_t jpeg_decode_to_lcd(
             {
                 lcd_set_text_osd(fb,
                                  info.width,
-                                 block_lines,
-                                 current_y,
+                                 stripe_lines,
+                                 display_y,
                                  LCD_BATTERY_TEXT_X,
                                  LCD_BATTERY_TEXT_Y,
                                  battery_text);
@@ -1188,8 +1289,8 @@ static esp_err_t jpeg_decode_to_lcd(
             {
                 lcd_set_text_osd(fb,
                                  info.width,
-                                 block_lines,
-                                 current_y,
+                                 stripe_lines,
+                                 display_y,
                                  LCD_ALTITUDE_TEXT_X,
                                  LCD_ALTITUDE_TEXT_Y,
                                  altitude_text);
@@ -1199,8 +1300,8 @@ static esp_err_t jpeg_decode_to_lcd(
             {
                 lcd_set_text_osd(fb,
                                  info.width,
-                                 block_lines,
-                                 current_y,
+                                 stripe_lines,
+                                 display_y,
                                  LCD_YAW_LOCK_TEXT_X,
                                  LCD_FLIGHT_MODE_TEXT_Y,
                                  "yawlocked");
@@ -1210,8 +1311,8 @@ static esp_err_t jpeg_decode_to_lcd(
             {
                 lcd_set_text_osd(fb,
                                  info.width,
-                                 block_lines,
-                                 current_y,
+                                 stripe_lines,
+                                 display_y,
                                  LCD_CAREFREE_TEXT_X,
                                  LCD_FLIGHT_MODE_TEXT_Y,
                                  "carefree");
@@ -1222,17 +1323,21 @@ static esp_err_t jpeg_decode_to_lcd(
         {
             .buf = fb,
             .x = 0,
-            .y = current_y,
+            .y = display_y,
             .width = info.width,
-            .height = block_lines,
-            .frame_end = (current_y + block_lines >= info.height),
+            .height = stripe_lines,
+            .frame_end = last_block,
             .frame_start_tick = frame_start_tick,
         };
 
         xQueueSend(lcd_queue, &msg, portMAX_DELAY);
 
-        current_y += block_lines;
+        fb = NULL;
+        stripe_lines = 0;
     }
+
+    if (fb != NULL)
+        lcd_release_buffer(fb);
 
     jpeg_free_align(block_buf);
 
@@ -1510,6 +1615,8 @@ static bool jpeg_check_basic(const uint8_t *data, uint32_t size)
  
 #define JPEG_PACKET_PAYLOAD_SIZE    (MAX_PACKET_SIZE - sizeof(packet_header_t))
 #define MAX_JPEG_PACKETS            64
+#define VIDEO_RX_STATS_INTERVAL_MS  2000
+#define VIDEO_FRAME_RESYNC_MS       500
 
 static bool jpeg_check_markers(const uint8_t *data, uint32_t size)
 {
@@ -1531,6 +1638,7 @@ static void jpeg_decoder_task(void *arg)
 
     lcd_fill_screen(0x0000);
     lcd_set_text_pos(0, LCD_STATUS_TEXT_Y, "Connecting WiFi...");
+    lcd_ready = true;
 
     uint8_t *jpeg_buffer = malloc(JPEG_MAX_SIZE);
     uint8_t *packet_bitmap = calloc(MAX_JPEG_PACKETS, 1);
@@ -1556,6 +1664,11 @@ static void jpeg_decoder_task(void *arg)
     uint16_t received_packets = 0;
     uint32_t frame_size = 0;
     TickType_t frame_tick = 0;
+    TickType_t stats_tick = xTaskGetTickCount();
+    uint32_t last_displayed = lcd_video_frames_done;
+    unsigned frames_ready = 0, frames_queued = 0, frames_incomplete = 0;
+    unsigned frames_oversize = 0, decode_failures = 0;
+    uint32_t rx_ticks = 0, decode_ticks = 0;
 
     while (1)
     {
@@ -1565,8 +1678,8 @@ static void jpeg_decoder_task(void *arg)
         uint8_t decoder_sys_state = sys_get_state();
         _sys_unlock();
 
-        /* Do not let incoming video overwrite the LCD timing test pattern. */
-        if (S_TESTING == decoder_sys_state)
+        /* Give the local screens exclusive use of the display while locked or in settings. */
+        if (decoder_sys_state == S_CONFIG || decoder_sys_state == S_LOCKED)
         {
             if (sock >= 0)
             {
@@ -1581,6 +1694,9 @@ static void jpeg_decoder_task(void *arg)
             frame_size = 0;
             memset(packet_bitmap, 0, MAX_JPEG_PACKETS);
 
+            video_display_fps_x10 = 0;
+            if (decoder_sys_state == S_CONFIG)
+                settings_lcd_ready = true;
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
@@ -1604,6 +1720,7 @@ static void jpeg_decoder_task(void *arg)
 
                 memset(packet_bitmap, 0, MAX_JPEG_PACKETS);
 
+                video_display_fps_x10 = 0;
                 lcd_fill_screen(0x0000);
                 lcd_set_text_pos(0, LCD_STATUS_TEXT_Y, "Connecting WiFi...");
 
@@ -1617,6 +1734,11 @@ static void jpeg_decoder_task(void *arg)
         if (!wifi_last)
         {
             wifi_last = true;
+            stats_tick = xTaskGetTickCount();
+            last_displayed = lcd_video_frames_done;
+            frames_ready = frames_queued = frames_incomplete = frames_oversize = decode_failures = 0;
+            rx_ticks = decode_ticks = 0;
+            video_display_fps_x10 = 0;
 
             _sys_lock(0);
             uint8_t sys_state = sys_get_state();
@@ -1666,6 +1788,29 @@ static void jpeg_decoder_task(void *arg)
             }
         }
 
+        const TickType_t now = xTaskGetTickCount();
+        if (now - stats_tick >= pdMS_TO_TICKS(VIDEO_RX_STATS_INTERVAL_MS))
+        {
+            const uint32_t displayed = lcd_video_frames_done;
+            const uint32_t elapsed_ms = (now - stats_tick) * portTICK_PERIOD_MS;
+            const uint32_t display_count = displayed - last_displayed;
+            video_display_fps_x10 = (display_count * 10000U + elapsed_ms / 2U) / elapsed_ms;
+            if (frames_ready || frames_incomplete || frames_oversize || display_count || decode_failures)
+            {
+                ESP_LOGI(TAG, "VIDEO RX %lu ms: mode=single complete=%u queued=%u lcd_done=%lu incomplete=%u oversize=%u decode_err=%u rx_avg=%lu ms decode_avg=%lu ms lcd_ms=%lu",
+                         (unsigned long)elapsed_ms, frames_ready,
+                         frames_queued, (unsigned long)display_count,
+                         frames_incomplete, frames_oversize, decode_failures,
+                         (unsigned long)(frames_ready ? rx_ticks * portTICK_PERIOD_MS / frames_ready : 0),
+                         (unsigned long)(frames_queued ? decode_ticks * portTICK_PERIOD_MS / frames_queued : 0),
+                         (unsigned long)last_video_pipeline_ms);
+            }
+            stats_tick = now;
+            last_displayed = displayed;
+            frames_ready = frames_queued = frames_incomplete = frames_oversize = decode_failures = 0;
+            rx_ticks = decode_ticks = 0;
+        }
+
         uint8_t packet[MAX_PACKET_SIZE];
 
         struct sockaddr_in src_addr;
@@ -1712,8 +1857,13 @@ static void jpeg_decoder_task(void *arg)
         /*
          * 先检查数据包基本字段。
          */
+        if (header->total_size > JPEG_MAX_SIZE)
+        {
+            if (header->seq_num == 0)
+                ++frames_oversize;
+            continue;
+        }
         if (header->total_size == 0 ||
-            header->total_size > JPEG_MAX_SIZE ||
             header->total_packets == 0 ||
             header->total_packets > MAX_JPEG_PACKETS)
         {
@@ -1738,14 +1888,43 @@ static void jpeg_decoder_task(void *arg)
             continue;
         }
 
+        uint32_t offset = header->seq_num * JPEG_PACKET_PAYLOAD_SIZE;
+
+        if (offset >= header->total_size)
+            continue;
+
+        uint32_t remaining = header->total_size - offset;
+
+        uint16_t expected_data_len =
+            remaining > JPEG_PACKET_PAYLOAD_SIZE ?
+            JPEG_PACKET_PAYLOAD_SIZE :
+            remaining;
+
+        /*
+         * 非末包必须是完整负载长度，末包必须等于剩余长度。
+         */
+        if (header->data_len != expected_data_len)
+            continue;
+
+        if (offset + header->data_len > header->total_size)
+            continue;
+
         /*
          * 收到新帧，丢弃上一帧未完成的数据。
          */
         if (header->frame_id != current_frame_id)
         {
+            const TickType_t received_at = xTaskGetTickCount();
+            if (current_frame_id != UINT32_MAX &&
+                (uint32_t)(header->frame_id - current_frame_id) >= 0x80000000U &&
+                received_at - frame_tick < pdMS_TO_TICKS(VIDEO_FRAME_RESYNC_MS))
+            {
+                continue;
+            }
             if (current_frame_id != UINT32_MAX &&
                 received_packets != expected_packets)
             {
+                ++frames_incomplete;
                 ESP_LOGD(TAG, "Drop incomplete frame:%lu, packets:%u/%u",
                          (unsigned long)current_frame_id,
                          received_packets,
@@ -1756,7 +1935,7 @@ static void jpeg_decoder_task(void *arg)
             expected_packets = header->total_packets;
             received_packets = 0;
             frame_size = header->total_size;
-            frame_tick = xTaskGetTickCount();
+            frame_tick = received_at;
 
             memset(packet_bitmap, 0, MAX_JPEG_PACKETS);
         }
@@ -1770,27 +1949,6 @@ static void jpeg_decoder_task(void *arg)
         {
             continue;
         }
-
-        uint32_t offset = header->seq_num * JPEG_PACKET_PAYLOAD_SIZE;
-
-        if (offset >= frame_size)
-            continue;
-
-        uint32_t remaining = frame_size - offset;
-
-        uint16_t expected_data_len =
-            remaining > JPEG_PACKET_PAYLOAD_SIZE ?
-            JPEG_PACKET_PAYLOAD_SIZE :
-            remaining;
-
-        /*
-         * 非末包必须是完整负载长度，末包必须等于剩余长度。
-         */
-        if (header->data_len != expected_data_len)
-            continue;
-
-        if (offset + header->data_len > frame_size)
-            continue;
 
         /*
          * 重复包直接忽略。
@@ -1809,9 +1967,12 @@ static void jpeg_decoder_task(void *arg)
         if (received_packets == expected_packets)
         {
             TickType_t cost = xTaskGetTickCount() - frame_tick;
+            ++frames_ready;
+            rx_ticks += cost;
 
             if (!jpeg_check_markers(jpeg_buffer, frame_size))
             {
+                ++decode_failures;
                 printf("Invalid JPEG markers, frame:%lu, size:%lu, cost:%lu ms",
                          (unsigned long)current_frame_id,
                          (unsigned long)frame_size,
@@ -1819,6 +1980,7 @@ static void jpeg_decoder_task(void *arg)
             }
             else
             {
+                const TickType_t decode_start = xTaskGetTickCount();
                 esp_err_t decode_ret = jpeg_decode_to_lcd(
                     jpeg_buffer,
                     frame_size,
@@ -1826,19 +1988,23 @@ static void jpeg_decoder_task(void *arg)
 
                 if (decode_ret != ESP_OK)
                 {
+                    ++decode_failures;
                     printf("JPEG decode failed, frame:%lu, size:%lu, err:%s\r\n",
                            (unsigned long)current_frame_id,
                            (unsigned long)frame_size,
                            esp_err_to_name(decode_ret));
                 }
+                else
+                {
+                    ++frames_queued;
+                    decode_ticks += xTaskGetTickCount() - decode_start;
+                }
             }
 
-            current_frame_id = UINT32_MAX;
+            /* Keep the completed frame ID so late duplicate packets cannot reopen it. */
             expected_packets = 0;
             received_packets = 0;
             frame_size = 0;
-
-            memset(packet_bitmap, 0, MAX_JPEG_PACKETS);
         }
     }
 } 
@@ -1870,26 +2036,21 @@ int nvs_data_write(const char * key, const void * w_data, size_t w_len)
     err = nvs_open("trim", NVS_READWRITE, &w_handle);
     if (err != ESP_OK) return err;
 
-    // Write
     err = nvs_set_blob(w_handle, key, w_data, w_len);
-    if (err != ESP_OK) return err;
-
-    // Commit
-    err = nvs_commit(w_handle);
-    if (err != ESP_OK) return err;
-
-    // Close
+    if (err == ESP_OK)
+        err = nvs_commit(w_handle);
     nvs_close(w_handle);
-    return ESP_OK;
-}  
+    return err;
+}
 
-static void sys_save_cfg(void)
+static esp_err_t sys_save_cfg(const sys_cfg_t *cfg)
 {
-    nvs_data_write("sys", &sys_cfg, sizeof(sys_cfg_t)); 
+    esp_err_t err = nvs_data_write("sys", cfg, sizeof(*cfg));
+    if (err != ESP_OK)
+        return err;
 
-    uint32_t magic = CONFIG_NVS_SIGN_MAGIC;
-    
-    int save_err = nvs_data_write("magic", &magic, sizeof(uint32_t)); 
+    const uint32_t magic = CONFIG_NVS_SIGN_MAGIC;
+    return nvs_data_write("magic", &magic, sizeof(magic));
 }
 
 static void cmd_tx_task(void *pvParameters)
@@ -1961,11 +2122,24 @@ static void cmd_tx_task(void *pvParameters)
 
     if (need_write)
     {
-        sys_save_cfg();
+        sys_save_cfg(&sys_cfg);
     }
 
     static bool landing = false;
+    enum { MENU_MAIN, MENU_TRIM, MENU_FLIP, MENU_TEST, MENU_RESET } menu_page = MENU_MAIN;
+    unsigned menu_item = 0;
     uint8_t test_screen = 0;
+    bool menu_needs_clear = true;
+    bool menu_stick_ready = false;
+    bool unlock_guide_visible = false;
+    bool connecting_screen_visible = false;
+    char last_stick_text[64] = "";
+    char menu_ip_last[32] = "";
+    bool wait_unlock_gesture_release = false;
+    const char *const menu_labels[] = {
+        "Carefree", "Stick trim",
+        "Camera flip", "LCD test", "Save and exit", "Factory reset"
+    };
 
     for (;;)
     {  
@@ -1979,10 +2153,34 @@ static void cmd_tx_task(void *pvParameters)
         uint8_t sys_state = sys_get_state();
         _sys_unlock();
  
+        const bool show_connecting = sys_state == S_DISCONNECTED;
+        if (lcd_ready && show_connecting && !connecting_screen_visible)
+        {
+            lcd_fill_screen(0x0000);
+            lcd_set_text_pos(0, LCD_STATUS_TEXT_Y, "Connecting WiFi...");
+            connecting_screen_visible = true;
+        }
+        else if (!show_connecting)
+        {
+            connecting_screen_visible = false;
+        }
+
+        const bool show_unlock_guide = wf_is_connected && sys_state == S_LOCKED;
+        if (lcd_ready && show_unlock_guide && !unlock_guide_visible)
+        {
+            lcd_draw_unlock_guide();
+            last_stick_text[0] = '\0';
+            unlock_guide_visible = true;
+        }
+        else if (!show_unlock_guide)
+        {
+            unlock_guide_visible = false;
+        }
+
         /* JPEG frames carry their own transparent OSD. Only use the direct
          * LCD path when no video is arriving, otherwise its black clearing
          * rectangle would cover part of the image. */
-        if (!video_frame_is_active())
+        if (lcd_ready && sys_state == S_FREE_CONTROL && !video_frame_is_active())
         {
             char battery_text[16] = "";
             if (wf_is_connected)
@@ -2048,39 +2246,219 @@ static void cmd_tx_task(void *pvParameters)
         { 
             case S_CONFIG:
             {
-                if (key_bits & SYS_KEY_CLICKED)
+                if (!settings_lcd_ready)
+                    break;
+
+                int move = 0;
+                const bool hold = (key_bits & SYS_KEY_LONG_PRESSED) != 0;
+                bool enter = false;
+                bool back = false;
+                const float stick_x = joy_control.x;
+                const float stick_y = joy_control.y;
+                const float abs_x = fabsf(stick_x);
+                const float abs_y = fabsf(stick_y);
+
+                /* Require centering between actions, including after entering trim. */
+                if (abs_x < ROLL_TRIM_TRIGGER / 2 && abs_y < PITCH_TRIM_TRIGGER / 2)
+                    menu_stick_ready = true;
+
+                if (menu_page != MENU_TRIM && menu_stick_ready &&
+                    (abs_x >= ROLL_TRIM_TRIGGER || abs_y >= PITCH_TRIM_TRIGGER))
                 {
-                    sys_cfg.carefree = !sys_cfg.carefree;
-                }
-
-                lcd_set_text_pos(0, LCD_STATUS_TEXT_Y,  sys_cfg.carefree ? "carefree" : "");
-
-                if (key_bits & SYS_KEY_LONG_PRESSED)
-                {
-                    _sys_lock(0);
-                    system_state = S_LOCKED;
-                    _sys_unlock();
-
-                    sys_save_cfg(); 
-
-                    break; 
-                }
-
-                if (key_bits & SYS_KEY_DOUBLE_CLICKED)
-                {  
-                    if (ROTATION_180==sys_cfg.rotation)
+                    menu_stick_ready = false;
+                    if (abs_y >= PITCH_TRIM_TRIGGER && abs_y >= abs_x)
+                        move = stick_y > 0 ? 1 : -1;
+                    else if (abs_x >= ROLL_TRIM_TRIGGER)
                     {
-                        sys_cfg.rotation = ROTATION_0;
+                        enter = stick_x > 0;
+                        back = stick_x < 0;
                     }
-                    else
-                    {
-                        sys_cfg.rotation = ROTATION_180;
-                    } 
-
+                }
+                char line[40];
+                const bool redraw = menu_needs_clear;
+                if (redraw)
+                {
                     lcd_fill_screen(0x0000);
+                    menu_needs_clear = false;
                 }
 
-                static int8_t last_roll_dir = 0;
+                if (menu_page == MENU_MAIN)
+                {
+                    const unsigned count = sizeof(menu_labels) / sizeof(menu_labels[0]);
+                    if (move)
+                        menu_item = (menu_item + count + move) % count;
+                    if (enter)
+                    {
+                        switch (menu_item)
+                        {
+                            case 0: sys_cfg.carefree = !sys_cfg.carefree; break;
+                            case 1: menu_page = MENU_TRIM; break;
+                            case 2: menu_page = MENU_FLIP; break;
+                            case 3: menu_page = MENU_TEST; test_screen = 0; break;
+                            case 5: menu_page = MENU_RESET; break;
+                            case 4:
+                            {
+                                if (sys_save_cfg(&sys_cfg) != ESP_OK)
+                                {
+                                    lcd_set_text_pos(8, 0, "Save failed - Right to retry");
+                                    break;
+                                }
+                                lcd_fill_screen(0x0000);
+                                lcd_set_text_pos(0, LCD_STATUS_TEXT_Y,
+                                                 (wf_is_connected ? "Waiting for unlocking" : "Connecting WiFi..."));
+                                _sys_lock(0);
+                                wait_unlock_gesture_release = true;
+                                system_state = wf_is_connected ? S_LOCKED : S_DISCONNECTED;
+                                _sys_unlock();
+                                break;
+                            }
+                        }
+                        if (menu_page != MENU_MAIN)
+                        {
+                            menu_item = 0;
+                            menu_stick_ready = false;
+                            menu_needs_clear = true;
+                            if (menu_page == MENU_TEST)
+                            {
+                                lcd_draw_test_pattern(test_screen);
+                                menu_needs_clear = false;
+                            }
+                            break;
+                        }
+                        if (menu_item == 4)
+                            break;
+                    }
+                    char ip_line[32];
+                    char *ip = wifi_get_ip_address();
+                    if (wf_is_connected && wifi_is_valid_ipv4_address(ip))
+                        snprintf(ip_line, sizeof(ip_line), "IP: %s", ip);
+                    else
+                        snprintf(ip_line, sizeof(ip_line), "IP: Not connected");
+
+                    if (redraw || strcmp(ip_line, menu_ip_last) != 0)
+                    {
+                        lcd_set_text_pos(8, 216, ip_line);
+                        snprintf(menu_ip_last, sizeof(menu_ip_last), "%s", ip_line);
+                    }
+                    if (!move && !enter && !redraw)
+                        break;
+                    lcd_set_text_pos(8, 0, "Settings: Up/Down, Right select");
+                    for (unsigned i = 0; i < count; ++i)
+                    {
+                        const char *value = i == 0 ? (sys_cfg.carefree ? ": On" : ": Off") : "";
+                        snprintf(line, sizeof(line), "%c %s%s", i == menu_item ? '>' : ' ', menu_labels[i], value);
+                        lcd_set_text_pos(8, 24 + i * 32, line);
+                    }
+                    break;
+                }
+
+                if (menu_page == MENU_RESET)
+                {
+                    if (move)
+                        menu_item ^= 1U;
+
+                    if (back || (enter && menu_item == 0))
+                    {
+                        menu_page = MENU_MAIN;
+                        menu_item = 5;
+                        menu_needs_clear = true;
+                        break;
+                    }
+
+                    if (enter && menu_item == 1)
+                    {
+                        const esp_err_t reset_result = nvs_flash_erase();
+                        if (reset_result == ESP_OK)
+                            esp_restart();
+
+                        ESP_LOGE(TAG, "Factory reset failed: %s", esp_err_to_name(reset_result));
+                        lcd_set_text_pos(8, 144, "Reset failed. Left to cancel.");
+                        break;
+                    }
+
+                    if (redraw || move)
+                    {
+                        lcd_set_text_pos(8, 0, "Factory reset");
+                        lcd_set_text_pos(8, 32, "Erase all saved settings?");
+                        lcd_set_text_pos(8, 56, "Controller will restart.");
+                        lcd_set_text_pos(8, 88, menu_item == 0 ? "> Cancel" : "  Cancel");
+                        lcd_set_text_pos(8, 112, menu_item == 1 ? "> Erase and restart" : "  Erase and restart");
+                        lcd_set_text_pos(8, 216, "Up/Down, Right select, Left back");
+                    }
+                    break;
+                }
+
+                if (menu_page == MENU_TEST)
+                {
+                    if (back)
+                    {
+                        menu_page = MENU_MAIN;
+                        menu_item = 3;
+                        menu_needs_clear = true;
+                    }
+                    else if (move)
+                    {
+                        test_screen = (test_screen + LCD_TEST_SCREEN_COUNT + move) % LCD_TEST_SCREEN_COUNT;
+                        lcd_draw_test_pattern(test_screen);
+                    }
+                    break;
+                }
+
+                if (menu_page == MENU_FLIP)
+                {
+                    static const char *const labels[] = {"Camera flip", "Horizontal", "Vertical", "Back"};
+                    static const uint8_t bits[] = {CAMERA_FLIP_ENABLED, CAMERA_FLIP_HORIZONTAL, CAMERA_FLIP_VERTICAL};
+                    if (move)
+                        menu_item = (menu_item + 4U + move) % 4U;
+                    if (back || (enter && menu_item == 3))
+                    {
+                        menu_page = MENU_MAIN;
+                        menu_item = 2;
+                        menu_needs_clear = true;
+                        break;
+                    }
+                    if (!move && !enter && !redraw)
+                        break;
+
+                    uint8_t flags;
+                    esp_err_t err = camera_flip_load(&flags);
+                    if (enter && err == ESP_OK &&
+                        (menu_item == 0 || (flags & CAMERA_FLIP_ENABLED)))
+                    {
+                        const uint8_t new_flags = flags ^ bits[menu_item];
+                        err = camera_flip_save(new_flags);
+                        if (err == ESP_OK)
+                            flags = new_flags;
+                    }
+                    lcd_set_text_pos(8, 0, "Camera flip: Right set, Left back");
+                    for (unsigned i = 0; i < 4; ++i)
+                    {
+                        const char *value = i == 3 ? "" : err != ESP_OK ? ": NVS error" :
+                                            (i != 0 && !(flags & CAMERA_FLIP_ENABLED)) ? ": Disabled" :
+                                            (flags & bits[i]) ? ": On" : ": Off";
+                        snprintf(line, sizeof(line), "%c %s%s", i == menu_item ? '>' : ' ', labels[i], value);
+                        lcd_set_text_pos(8, 24 + i * 32, line);
+                    }
+                    break;
+                }
+
+                if (hold)
+                {
+                    menu_page = MENU_MAIN;
+                    menu_item = 1;
+                    menu_stick_ready = false;
+                    menu_needs_clear = true;
+                    break;
+                }
+                if (redraw)
+                {
+                    lcd_set_text_pos(8, 24, "Stick trim - move sticks");
+                    lcd_set_text_pos(8, 88, "Hold button to go back");
+                }
+                const float old_roll_trim = sys_cfg.roll_trim;
+                const float old_pitch_trim = sys_cfg.pitch_trim;
+
+                                static int8_t last_roll_dir = 0;
                 static int8_t last_pitch_dir = 0;
                 static TickType_t roll_press_tick = 0;
                 static TickType_t pitch_press_tick = 0;
@@ -2088,8 +2466,8 @@ static void cmd_tx_task(void *pvParameters)
                 static TickType_t pitch_repeat_tick = 0;
 
                 TickType_t now = xTaskGetTickCount();
-                int8_t roll_dir = joy_control.x > ROLL_TRIM_TRIGGER ? 1 : (joy_control.x < -ROLL_TRIM_TRIGGER ? -1 : 0);
-                int8_t pitch_dir = joy_control.y > PITCH_TRIM_TRIGGER ? 1 : (joy_control.y < -PITCH_TRIM_TRIGGER ? -1 : 0);
+                int8_t roll_dir = (menu_stick_ready && abs_x > ROLL_TRIM_TRIGGER) ? (stick_x > 0 ? 1 : -1) : 0;
+                int8_t pitch_dir = (menu_stick_ready && abs_y > PITCH_TRIM_TRIGGER) ? (stick_y > 0 ? 1 : -1) : 0;
 
                 // joy_control.x 对应 roll
                 if (roll_dir == 0) 
@@ -2127,49 +2505,41 @@ static void cmd_tx_task(void *pvParameters)
                 char show_cfg[64] = {0};
 
                 snprintf(show_cfg, sizeof(show_cfg), "roll trim:(%+.1f) pitch trim:(%+.1f), %d", sys_cfg.roll_trim, sys_cfg.pitch_trim, (ROTATION_180==sys_cfg.rotation)?180:0);
-                lcd_set_text_pos(0, LCD_JOY_STICK_RAW_TEXT_Y, show_cfg);
+                if (redraw || sys_cfg.roll_trim != old_roll_trim || sys_cfg.pitch_trim != old_pitch_trim)
+                    lcd_set_text_pos(8, 56, show_cfg);
 
                 char show_ip[64] = {0};
 
                 char *check_ip = wifi_get_ip_address();
 
-                if (wifi_is_valid_ipv4_address(check_ip))
+                if (redraw && wifi_is_valid_ipv4_address(check_ip))
                 { 
                     snprintf(show_ip, sizeof(show_ip), "ip:%s", check_ip);
-                    lcd_set_text_pos(168+8, LCD_STATUS_TEXT_Y, show_ip);
+                    lcd_set_text_pos(8, 120, show_ip);
                 } 
             }
             break;
 
             case S_DISCONNECTED:
             {
-                if (key_bits & SYS_KEY_LONG_PRESSED)
+                if (lcd_ready && (key_bits & SYS_KEY_LONG_PRESSED))
                 {
+                    settings_lcd_ready = false;
+                    menu_page = MENU_MAIN;
+                    menu_item = 0;
+                    menu_stick_ready = false;
+                    menu_needs_clear = true;
                     _sys_lock(0);
-                    system_state = S_TESTING;
-                    _sys_unlock(); 
+                    system_state = S_CONFIG;
+                    _sys_unlock();
+                    break;
+                }
 
-                    /* Allow the decoder receive timeout and pending LCD
-                     * transfers to finish before drawing the timing image. */
-                    vTaskDelay(pdMS_TO_TICKS(150));
-
-                    test_screen = 0;
-                    lcd_draw_test_pattern(test_screen);
-
-                    break; 
-                } 
-                
                 if (wf_is_connected)
                 {
+                    wait_unlock_gesture_release = true;
                     _sys_lock(0);
-                    if (unlocked)
-                    {
-                        system_state = S_FREE_CONTROL;
-                    }
-                    else
-                    {
-                        system_state = S_LOCKED;
-                    } 
+                    system_state = S_LOCKED;
                     _sys_unlock();
                 }
             }
@@ -2194,19 +2564,12 @@ static void cmd_tx_task(void *pvParameters)
                     }
                 }
 
-                if (key_bits & SYS_KEY_LONG_PRESSED)
-                { 
-                    _sys_lock(0);
-                    system_state = S_CONFIG;
-                    _sys_unlock(); 
-                }
-
                 tick_send = now;
 
                 if (!wf_is_connected)
                 {
                     _sys_lock(0);
-                    system_state = S_DISCONNECTED; 
+                    system_state = S_DISCONNECTED;
                     _sys_unlock();
                 }
                 else
@@ -2228,64 +2591,56 @@ static void cmd_tx_task(void *pvParameters)
 
             case S_LOCKED:
             {
+                if (!wf_is_connected)
+                {
+                    _sys_lock(0);
+                    system_state = S_DISCONNECTED;
+                    _sys_unlock();
+                    break;
+                }
+
                 bool toggle_lock = ((joy_control.x_raw > 4000) &&((joy_thrust.x_raw>4000) && (joy_thrust.x_raw<4096)));
 
                 if (!unlocked)
-                { 
+                {
+                    if (key_bits & SYS_KEY_LONG_PRESSED)
+                    {
+                        settings_lcd_ready = false;
+                        menu_page = MENU_MAIN;
+                        menu_item = 0;
+                        menu_stick_ready = false;
+                        menu_needs_clear = true;
+                        _sys_lock(0);
+                        system_state = S_CONFIG;
+                        _sys_unlock();
+                        break;
+                    }
+                    if (!lcd_ready)
+                        break;
                     char show_x_raw[64]={0};
 
                     snprintf(show_x_raw, sizeof(show_x_raw), "l:(%d,%d)  r:(%d,%d) fw:%.8s", joy_thrust.x_raw, joy_thrust.y_raw, joy_control.x_raw, joy_control.y_raw, CONFIG_FIRMWARE_VERSION);
 
-                    lcd_set_text_pos(0, LCD_JOY_STICK_RAW_TEXT_Y, show_x_raw);  
+                    if (strcmp(last_stick_text, show_x_raw) != 0)
+                    {
+                        lcd_set_text_pos(0, LCD_JOY_STICK_RAW_TEXT_Y, show_x_raw);
+                        snprintf(last_stick_text, sizeof(last_stick_text), "%s", show_x_raw);
+                    }
 
-                    if (toggle_lock)
+                    if (!toggle_lock)
+                        wait_unlock_gesture_release = false;
+                    if (toggle_lock && !wait_unlock_gesture_release)
                     {
                         unlocked = true; 
                     }
                 }
                 else
                 { 
-                    if (!wf_is_connected)
-                    {
-                        _sys_lock(0);
-                        system_state = S_DISCONNECTED;
-                        _sys_unlock();
-                    }
-                    else
-                    { 
-                        if (unlocked)
-                        {
-                            _sys_lock(0);
-                            system_state = S_FREE_CONTROL; 
-                            _sys_unlock();
-                            
-                            lcd_reset_text();
-                        } 
-                    }
+                    lcd_fill_screen(0x0000);
+                    _sys_lock(0);
+                    system_state = S_FREE_CONTROL;
+                    _sys_unlock();
                 }   
-            }
-            break;
-
-            case S_TESTING:
-            {
-                if (key_bits & SYS_KEY_CLICKED)
-                {
-                    if (++test_screen < LCD_TEST_SCREEN_COUNT)
-                    {
-                        lcd_draw_test_pattern(test_screen);
-                    }
-                    else
-                    {
-                        test_screen = 0;
-
-                        _sys_lock(0);
-                        system_state = S_DISCONNECTED;
-                        _sys_unlock();
-
-                        lcd_fill_screen(0x0000);
-                        lcd_set_text_pos(0, LCD_STATUS_TEXT_Y, "Connecting WiFi...");
-                    }
-                }
             }
             break;
 
@@ -2296,13 +2651,6 @@ static void cmd_tx_task(void *pvParameters)
 
         if (system_state_last != system_state)
         { 
-            if (S_CONFIG == system_state_last)
-            {
-                printf("config trim\r\n"); 
-                
-                lcd_reset_text();
-            }
-
             if (S_DISCONNECTED == system_state)
             {
                 unlocked = false; 
@@ -2329,6 +2677,10 @@ void app_main(void)
         err = nvs_flash_init();
     }
  
+    err = camera_flip_init();
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "Camera flip settings not loaded: %s", esp_err_to_name(err));
+
     key_event_group = xEventGroupCreate();   
 
     free_buf_queue = xQueueCreate( LCD_BUF_NUM, sizeof(uint8_t *));

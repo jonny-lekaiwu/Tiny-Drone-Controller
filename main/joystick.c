@@ -49,7 +49,7 @@ void joystick_init(joystick_t *joy)
 {
     adc_oneshot_chan_cfg_t chan_cfg = {
         .bitwidth = ADC_BITWIDTH_DEFAULT,  // 12-bit
-        .atten = ADC_ATTEN_DB_11//ADC_ATTEN_DB_11         
+        .atten = ADC_ATTEN_DB_12
     };
 
     adc_oneshot_config_channel(adc_handle, joy->x_adc_channel, &chan_cfg); 

@@ -21,6 +21,7 @@
  * along with Tiny-Drone-Controller. If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <time.h>
@@ -28,10 +29,13 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_http_server.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include <sys/time.h>
  
 #include <rom/ets_sys.h>   
+#include "nvs.h"
 #include "web_ota.h"
 #include "esp_ota_ops.h"
 #include "esp_http_client.h"
@@ -195,8 +199,130 @@ err_handler:
     return ESP_FAIL;
 }
          
+/* One NVS byte: bit 0 enables flipping, bits 1 and 2 select the axes. */
+#define CAMERA_FLIP_NAMESPACE "video"
+#define CAMERA_FLIP_KEY "flip_flags"
+#define CAMERA_FLIP_MAX (CAMERA_FLIP_ENABLED | CAMERA_FLIP_HORIZONTAL | CAMERA_FLIP_VERTICAL)
+
+static SemaphoreHandle_t camera_flip_write_mutex;
+static uint8_t camera_flip_active;
+
+static esp_err_t camera_settings_page(httpd_req_t *req)
+{
+    extern const uint8_t camera_settings_start[] asm("_binary_camera_settings_html_start");
+    extern const uint8_t camera_settings_end[] asm("_binary_camera_settings_html_end");
+
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_send(req, (const char *)camera_settings_start,
+                           camera_settings_end - camera_settings_start - 1);
+}
+
+esp_err_t camera_flip_load(uint8_t *flags)
+{
+    nvs_handle_t handle;
+    *flags = 0;
+    esp_err_t err = nvs_open(CAMERA_FLIP_NAMESPACE, NVS_READONLY, &handle);
+    if (err == ESP_OK)
+    {
+        err = nvs_get_u8(handle, CAMERA_FLIP_KEY, flags);
+        nvs_close(handle);
+    }
+    if (err == ESP_ERR_NVS_NOT_FOUND)
+        return ESP_OK;
+    return err == ESP_OK && *flags > CAMERA_FLIP_MAX ? ESP_ERR_INVALID_STATE : err;
+}
+
+esp_err_t camera_flip_init(void)
+{
+    camera_flip_write_mutex = xSemaphoreCreateMutex();
+    if (camera_flip_write_mutex == NULL)
+        return ESP_ERR_NO_MEM;
+
+    uint8_t flags;
+    esp_err_t err = camera_flip_load(&flags);
+    if (err == ESP_OK)
+        __atomic_store_n(&camera_flip_active, flags, __ATOMIC_RELAXED);
+    return err;
+}
+
+uint8_t camera_flip_current(void)
+{
+    return __atomic_load_n(&camera_flip_active, __ATOMIC_RELAXED);
+}
+
+esp_err_t camera_flip_save(uint8_t flags)
+{
+    if (flags > CAMERA_FLIP_MAX)
+        return ESP_ERR_INVALID_ARG;
+    if (camera_flip_write_mutex == NULL)
+        return ESP_ERR_INVALID_STATE;
+
+    xSemaphoreTake(camera_flip_write_mutex, portMAX_DELAY);
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(CAMERA_FLIP_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK)
+    {
+        err = nvs_set_u8(handle, CAMERA_FLIP_KEY, flags);
+        if (err == ESP_OK)
+            err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err == ESP_OK)
+        __atomic_store_n(&camera_flip_active, flags, __ATOMIC_RELAXED);
+    xSemaphoreGive(camera_flip_write_mutex);
+    return err;
+}
+
+static esp_err_t camera_flip_get(httpd_req_t *req)
+{
+    uint8_t flags;
+    if (camera_flip_load(&flags) != ESP_OK)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                   "Unable to read camera settings");
+
+    char value = '0' + flags;
+    httpd_resp_set_type(req, HTTPD_TYPE_JSON);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, &value, 1);
+}
+
+static esp_err_t camera_flip_post(httpd_req_t *req)
+{
+    char value;
+    char content_type[32];
+    if (req->content_len != 1 ||
+        httpd_req_get_hdr_value_str(req, "Content-Type", content_type,
+                                  sizeof(content_type)) != ESP_OK ||
+        strcmp(content_type, "text/plain") != 0)
+    {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid camera settings");
+        return ESP_FAIL;
+    }
+    if (httpd_req_recv(req, &value, 1) != 1)
+    {
+        return ESP_FAIL;
+    }
+    if (value < '0' || value > '0' + CAMERA_FLIP_MAX)
+    {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid camera settings");
+    }
+
+    esp_err_t err = camera_flip_save(value - '0');
+    if (err != ESP_OK)
+    {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                   "Unable to save camera settings");
+    }
+
+    httpd_resp_set_type(req, HTTPD_TYPE_JSON);
+    return httpd_resp_send(req, &value, 1);
+}
+
 static const httpd_uri_t basic_handlers[] = 
 {
+    { .uri = "/settings", .method = HTTP_GET, .handler = camera_settings_page },
+    { .uri = "/api/camera-flip", .method = HTTP_GET, .handler = camera_flip_get },
+    { .uri = "/api/camera-flip", .method = HTTP_POST, .handler = camera_flip_post },
     { .uri      = "/",
       .method   = HTTP_GET,
       .handler  = get_handler,

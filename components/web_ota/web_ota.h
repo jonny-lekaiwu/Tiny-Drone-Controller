@@ -40,6 +40,15 @@ extern "C" {
 #include "esp_app_desc.h"
 #define CONFIG_FIRMWARE_VERSION (esp_app_get_description()->version)
   
+#define CAMERA_FLIP_ENABLED    (1U << 0)
+#define CAMERA_FLIP_HORIZONTAL (1U << 1)
+#define CAMERA_FLIP_VERTICAL   (1U << 2)
+
+esp_err_t camera_flip_init(void);
+uint8_t camera_flip_current(void);
+esp_err_t camera_flip_load(uint8_t *flags);
+esp_err_t camera_flip_save(uint8_t flags);
+
 #define CONFIG_SERVER_PORT      80
 #define WEB_BUFSIZE             4096 
 

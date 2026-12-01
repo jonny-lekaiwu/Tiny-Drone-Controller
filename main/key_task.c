@@ -42,11 +42,9 @@ static void key_event(key_handle_t key)
         } 
         break; 
 
-        case LONG_PRESS_HOLD:
-        {        
-            xEventGroupSetBits(key_event_group, SYS_KEY_LONG_PRESSED);  
-        } 
-        break;  
+        case LONG_PRESS_START:
+            xEventGroupSetBits(key_event_group, SYS_KEY_LONG_PRESSED);
+            break;
 
         case DOUBLE_CLICK:
         { 
@@ -77,7 +75,7 @@ void key_task(void *parameter)
 
     key_handle_set_read_cb((pin_read_callback_t)gpio_get_level);   
  
-    uint32_t key_mask = (KH_BIT(PRESS_DOWN)|KH_BIT(PRESS_UP)|KH_BIT(LONG_PRESS_HOLD)|KH_BIT(SINGLE_CLICK)|KH_BIT(DOUBLE_CLICK));
+    uint32_t key_mask = (KH_BIT(PRESS_DOWN)|KH_BIT(PRESS_UP)|KH_BIT(LONG_PRESS_START)|KH_BIT(SINGLE_CLICK)|KH_BIT(DOUBLE_CLICK));
 
     key_handle_register(&sw, key_event, CONFIG_PIN_YAM_LOCK_KEY, 0, key_mask); 
 

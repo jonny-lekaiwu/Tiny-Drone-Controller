@@ -33,7 +33,6 @@ extern "C" {
 #include <stdio.h>
 #include <stdlib.h>    
 
-#include "CJSON.h"
 
 #include "nvs_flash.h"
 #include "esp_event.h"

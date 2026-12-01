@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>图传设置 · Tiny Drone Controller</title>
+<style>
+body { margin: 0; background: #f4f6f8; color: #182230; font: 16px system-ui, sans-serif; }
+main { max-width: 36rem; margin: 2rem auto; padding: 0 1rem; }
+a { color: #145ba0; }
+h1 { font-size: 1.5rem; margin: 1rem 0; }
+fieldset { margin: 0; border: 0; padding: 0; background: white; border-radius: 12px; }
+.row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .9rem 1rem; min-height: 1.75rem; }
+.row + .row { border-top: 1px solid #e8ecf0; }
+.option { padding-left: 2rem; }
+.option:has(input:disabled) { color: #626d79; }
+small { display: block; margin-top: .25rem; color: #4b5868; }
+input { width: 1.2rem; height: 1.2rem; flex: none; accent-color: #1464ae; }
+button { margin-top: 1rem; padding: .65rem 1rem; border: 0; border-radius: 8px; background: #145ba0; color: white; font: inherit; }
+button:disabled { opacity: .6; }
+</style>
+</head>
+<body>
+<main>
+<a href="/">返回固件更新</a>
+<h1>图传设置</h1>
+<form id="settings">
+  <fieldset id="options" aria-label="摄像头翻转设置" disabled>
+    <label class="row"><span>摄像头翻转<small id="mode">读取设置中</small></span><input type="checkbox" id="enabled"></label>
+    <label class="row option">水平翻转（左右）<input type="checkbox" id="horizontal"></label>
+    <label class="row option">垂直翻转（上下）<input type="checkbox" id="vertical"></label>
+  </fieldset>
+  <button id="save" disabled>保存设置</button>
+  <p id="status" role="status"></p>
+</form>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const enabled = byId('enabled');
+const horizontal = byId('horizontal');
+const vertical = byId('vertical');
+const statusText = byId('status');
+const endpoint = '/api/camera-flip';
+
+function updateOptions() {
+    horizontal.disabled = vertical.disabled = !enabled.checked;
+    byId('mode').textContent = enabled.checked ? '已开启翻转设置' : '已关闭翻转设置';
+}
+
+enabled.addEventListener('change', updateOptions);
+
+async function loadSettings() {
+    try {
+        const response = await fetch(endpoint, { cache: 'no-store' });
+        if (!response.ok) throw new Error();
+        const flags = await response.json();
+        if (!Number.isInteger(flags) || flags < 0 || flags > 7) throw new Error();
+        enabled.checked = Boolean(flags & 1);
+        horizontal.checked = Boolean(flags & 2);
+        vertical.checked = Boolean(flags & 4);
+        updateOptions();
+        byId('options').disabled = byId('save').disabled = false;
+    } catch {
+        byId('mode').textContent = '无法读取设置';
+        statusText.textContent = '读取失败，请刷新页面重试。';
+    }
+}
+
+byId('settings').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (byId('save').disabled) return;
+    const flags = (enabled.checked ? 1 : 0) |
+                  (horizontal.checked ? 2 : 0) |
+                  (vertical.checked ? 4 : 0);
+    byId('options').disabled = byId('save').disabled = true;
+    statusText.textContent = '正在保存…';
+    try {
+        const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain' },
+            body: String(flags)
+        });
+        if (!response.ok) throw new Error();
+        statusText.textContent = '设置已保存。';
+    } catch {
+        statusText.textContent = '保存失败，请重试。';
+    } finally {
+        byId('options').disabled = byId('save').disabled = false;
+    }
+});
+
+loadSettings();
+</script>
+</body>
+</html>

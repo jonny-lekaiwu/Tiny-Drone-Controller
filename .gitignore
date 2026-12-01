@@ -2,3 +2,4 @@ build/
 .vscode/
 flash_all.bin
 scripts/__pycache__/
+/build-idf611
