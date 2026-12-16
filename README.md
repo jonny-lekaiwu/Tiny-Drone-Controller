@@ -138,7 +138,7 @@ BOM 清单：待补充。
 
 ### 4. 编译与烧录
 
-建议使用 **ESP-IDF v5.5.3**，与当前工程配置保持一致。打开 ESP-IDF 命令行，执行：
+建议使用 **ESP-IDF v6.1.1**，与当前工程配置保持一致。打开 ESP-IDF 命令行，执行：
 
 ```powershell
 git clone https://github.com/jonny-lekaiwu/Tiny-Drone-Controller.git
