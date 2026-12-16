@@ -58,50 +58,52 @@ void joystick_init(joystick_t *joy)
     joystick_calibrate(joy); 
 }
 
+#define ADC_FAST_BURST_SAMPLES 8
+
 uint16_t adc_read_filtered(adc_oneshot_unit_handle_t adc_handle, adc_channel_t channel)
 {
-    int samples[ADC_SAMPLE_COUNT];
-    int32_t valid_sum = 0; 
-    uint16_t val = 0; 
+    int32_t valid_sum = 0;
+    int raw = 0;
+    uint16_t min = 4095;
+    uint16_t max = 0;
 
-    int res = adc_oneshot_read(adc_handle, channel, (int *)&val);
-
-    if ((0 != res) || (val>4095)) 
+    /* Tight burst without vTaskDelay(1) inside the loop: avoids 800+ Hz
+     * high-priority task preemptions that previously starved UDP video RX
+     * and software JPEG decoding on the single-core ESP32-C3. */
+    for (int i = 0; i < ADC_FAST_BURST_SAMPLES; i++)
     {
-        printf("val:%d\r\n", val);
-    } 
-
-    uint16_t min=val;
-    uint16_t max=val;
-
-    for (int i = 0; i < ADC_SAMPLE_COUNT; i++) 
-    {  
-        adc_oneshot_read(adc_handle, channel, (int *)&val);
-        vTaskDelay(pdMS_TO_TICKS(1));
- 
-        samples[i] = val; 
-        valid_sum += val; 
-
-        if (val<min)
+        if (adc_oneshot_read(adc_handle, channel, &raw) != ESP_OK)
         {
-            min=val;
+            raw = 0;
         }
-        if (val>max)
+        if (raw < 0)
         {
-            max=val;
+            raw = 0;
         }
-    } 
+        else if (raw > 4095)
+        {
+            raw = 4095;
+        }
 
-    valid_sum-=(min+max);
-
-    if (valid_sum<0)
-    {
-        valid_sum=0;
+        const uint16_t val = (uint16_t)raw;
+        valid_sum += val;
+        if (val < min)
+        {
+            min = val;
+        }
+        if (val > max)
+        {
+            max = val;
+        }
     }
 
-    uint8_t cnt = ADC_SAMPLE_COUNT-2; 
+    valid_sum -= (int32_t)(min + max);
+    if (valid_sum < 0)
+    {
+        valid_sum = 0;
+    }
 
-    return valid_sum / cnt;
+    return (uint16_t)(valid_sum / (ADC_FAST_BURST_SAMPLES - 2));
 }
 
 void joystick_calibrate(joystick_t *joy) 
@@ -113,22 +115,29 @@ void joystick_calibrate(joystick_t *joy)
         x_sum += adc_read_filtered(adc_handle, joy->x_adc_channel);  
         y_sum += adc_read_filtered(adc_handle, joy->y_adc_channel); 
  
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(25));
     }
 
     joy->x_mid = x_sum / ADC_SAMPLE_COUNT_INIT;
     joy->y_mid = y_sum / ADC_SAMPLE_COUNT_INIT; 
+    joy->x_raw = joy->x_mid;
+    joy->y_raw = joy->y_mid;
 }
 
 
 void joystick_read(joystick_t *joy) 
 {   
-    joy->x_raw = adc_read_filtered(adc_handle, joy->x_adc_channel);
-    
-    if (joy->x_raw>4095)
-    printf("joy->x_raw:%d\r\n", joy->x_raw);
+    const uint16_t sample_x = adc_read_filtered(adc_handle, joy->x_adc_channel);
+    const uint16_t sample_y = adc_read_filtered(adc_handle, joy->y_adc_channel);
+    const bool first_read = (joy->x_raw == 0 && joy->y_raw == 0);
 
-    joy->y_raw = adc_read_filtered(adc_handle, joy->y_adc_channel);  
+    /* Smooth 1st-order IIR filter (alpha = 0.5) suppresses pot wiper noise with <15ms lag. */
+    joy->x_raw = first_read
+        ? sample_x
+        : (uint16_t)(((uint32_t)joy->x_raw + (uint32_t)sample_x + 1U) >> 1);
+    joy->y_raw = first_read
+        ? sample_y
+        : (uint16_t)(((uint32_t)joy->y_raw + (uint32_t)sample_y + 1U) >> 1);  
     // 2. 处理X轴偏移量（映射为-100~100，过滤死区）
     if (abs(joy->x_raw - joy->x_mid) < joy->dead_zone) 
     { 

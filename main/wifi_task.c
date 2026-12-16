@@ -372,6 +372,7 @@ static bool string_is_valid_utf8(const char *str, size_t len)
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 extern bool sys_yaw_is_locked(void);
+extern bool sys_ui_is_english(void);
 
 static int udp_sock = -1; 
 static QueueHandle_t udp_data_tx;
@@ -383,10 +384,14 @@ static volatile bool drone_altitude_holding;
 static volatile uint8_t drone_poshold_phase;
 static volatile uint8_t drone_poshold_reason;
 static volatile uint32_t drone_armed_idle_ms;
-static volatile bool drone_http_telem_seen;
+static volatile TickType_t drone_idle_expire_tick;
+static volatile TickType_t takeoff_inflight_until_tick;
+static volatile TickType_t landing_inflight_until_tick;
+static volatile bool connected_is_tiny_drone;
+static volatile uint32_t cached_udp_server_ip;
 
 static portMUX_TYPE status_hint_mux = portMUX_INITIALIZER_UNLOCKED;
-static char status_hint_text[44];
+static char status_hint_text[64];
 static TickType_t status_hint_expire_tick;
 static bool status_hint_live;
 
@@ -408,17 +413,6 @@ static void set_status_hint(const char *text, uint32_t duration_ms, bool live_ho
         status_hint_live = live_hold;
         status_hint_expire_tick = live_hold ? 0 :
             (xTaskGetTickCount() + pdMS_TO_TICKS(duration_ms));
-    }
-    portEXIT_CRITICAL(&status_hint_mux);
-}
-
-static void clear_live_status_hint(void)
-{
-    portENTER_CRITICAL(&status_hint_mux);
-    if (status_hint_live) {
-        status_hint_text[0] = '\0';
-        status_hint_expire_tick = 0;
-        status_hint_live = false;
     }
     portEXIT_CRITICAL(&status_hint_mux);
 }
@@ -464,7 +458,21 @@ uint8_t udp_get_drone_poshold_phase(void)
 
 uint32_t udp_get_drone_armed_idle_ms(void)
 {
+    const TickType_t exp = drone_idle_expire_tick;
+    if (exp != 0) {
+        const int32_t rem_ticks = (int32_t)(exp - xTaskGetTickCount());
+        if (rem_ticks > 0) {
+            return (uint32_t)rem_ticks * portTICK_PERIOD_MS;
+        }
+        drone_idle_expire_tick = 0;
+        drone_armed_idle_ms = 0;
+    }
     return drone_armed_idle_ms;
+}
+
+bool udp_is_tiny_drone_ap(void)
+{
+    return wifi_is_connected() && connected_is_tiny_drone;
 }
 
 bool udp_is_drone_assisted_mode(void)
@@ -480,22 +488,53 @@ bool udp_is_drone_altitude_holding(void)
            drone_altitude_holding;
 }
 
+bool udp_is_drone_taking_off(void)
+{
+    if (!udp_is_drone_assisted_mode() || drone_altitude_holding) {
+        return false;
+    }
+    const TickType_t until = takeoff_inflight_until_tick;
+    return until != 0 && (int32_t)(until - xTaskGetTickCount()) > 0;
+}
+
+bool udp_is_drone_landing(void)
+{
+    if (!udp_is_drone_assisted_mode()) {
+        return false;
+    }
+    const TickType_t until = landing_inflight_until_tick;
+    return until != 0 && (int32_t)(until - xTaskGetTickCount()) > 0;
+}
+
 bool udp_is_drone_airborne(void)
 {
-    if (drone_http_telem_seen) {
-        const uint8_t phase = drone_poshold_phase;
-        return phase == DRONE_POSHOLD_PHASE_SPINUP ||
-               phase == DRONE_POSHOLD_PHASE_TAKEOFF ||
-               phase == DRONE_POSHOLD_PHASE_HOVER ||
-               phase == DRONE_POSHOLD_PHASE_LANDING;
-    }
-    return udp_is_drone_altitude_holding();
+    return udp_is_drone_altitude_holding() ||
+           udp_is_drone_taking_off() ||
+           udp_is_drone_landing();
 }
 
 bool udp_request_poshold_cmd(uint8_t cmd)
 {
-    if (drone_cmd_queue == NULL || !wifi_is_connected()) {
+    if (drone_cmd_queue == NULL || !udp_is_tiny_drone_ap()) {
         return false;
+    }
+    const TickType_t now = xTaskGetTickCount();
+    if (cmd == DRONE_POSHOLD_CMD_TAKEOFF) {
+        takeoff_inflight_until_tick = now + pdMS_TO_TICKS(5200U);
+        landing_inflight_until_tick = 0;
+        drone_idle_expire_tick = 0;
+        drone_armed_idle_ms = 0;
+    } else if (cmd == DRONE_POSHOLD_CMD_LAND) {
+        takeoff_inflight_until_tick = 0;
+        landing_inflight_until_tick = now + pdMS_TO_TICKS(4200U);
+    } else if (cmd == DRONE_POSHOLD_CMD_ARM_IDLE) {
+        if (udp_get_drone_armed_idle_ms() > 0U) {
+            drone_idle_expire_tick = 0;
+            drone_armed_idle_ms = 0;
+        } else {
+            drone_idle_expire_tick = now + pdMS_TO_TICKS(6500U);
+            drone_armed_idle_ms = 6500U;
+        }
     }
     if (xQueueSend(drone_cmd_queue, &cmd, 0) != pdTRUE) {
         uint8_t dropped = 0;
@@ -558,7 +597,9 @@ static void udp_close(void)
     drone_poshold_phase = 0;
     drone_poshold_reason = 0;
     drone_armed_idle_ms = 0;
-    drone_http_telem_seen = false;
+    drone_idle_expire_tick = 0;
+    takeoff_inflight_until_tick = 0;
+    landing_inflight_until_tick = 0;
     set_status_hint(NULL, 0, false);
 
     if (udp_sock >= 0) 
@@ -627,9 +668,19 @@ static void udp_receive_crtp_packets(void)
                     drone_flight_mode = flight_mode;
                     if (len >= 13) {
                         const uint8_t hold_byte = rx_data[11];
+                        const bool was_holding = drone_altitude_holding;
                         drone_altitude_holding = (hold_byte == 1U);
+                        if (drone_altitude_holding) {
+                            takeoff_inflight_until_tick = 0;
+                            landing_inflight_until_tick = 0;
+                            drone_poshold_phase = DRONE_POSHOLD_PHASE_HOVER;
+                        } else if (was_holding && alt_hold_relative_height_mm <= 90) {
+                            landing_inflight_until_tick = 0;
+                            drone_poshold_phase = DRONE_POSHOLD_PHASE_GROUND;
+                        }
                         if (hold_byte >= 101U) {
                             drone_armed_idle_ms = (uint32_t)(hold_byte - 100U) * 100U;
+                            drone_idle_expire_tick = xTaskGetTickCount() + pdMS_TO_TICKS(drone_armed_idle_ms);
                         }
                     } else {
                         drone_altitude_holding = false;
@@ -648,9 +699,6 @@ static void udp_server_tx_task(void *pvParameters)
 {
     udp_packet_t out_packet = {0};
 
-    static uint8_t wifi_is_connected_last = 0;
-    static uint8_t err_cnt = 0;  
-    
     struct sockaddr_in dest_addr = {
         .sin_family = AF_INET,
         .sin_port = htons(2390),
@@ -659,8 +707,6 @@ static void udp_server_tx_task(void *pvParameters)
 
     while (1) 
     {
-        vTaskDelay(pdMS_TO_TICKS(10));
-
         uint8_t wf_is_connected = wifi_is_connected();
 
         if (wf_is_connected == false) 
@@ -669,36 +715,21 @@ static void udp_server_tx_task(void *pvParameters)
             {
                 udp_close();
             }
-            
+            vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
 
-        if (wf_is_connected)
+        if (udp_sock < 0)
         {
-            if (udp_sock<0)
-            {
-                udp_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP); 
-            } 
+            udp_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP); 
         }
 
-        if ((xQueueReceive(udp_data_tx, &out_packet, pdMS_TO_TICKS(20)) == pdTRUE))
+        if ((xQueueReceive(udp_data_tx, &out_packet, pdMS_TO_TICKS(15)) == pdTRUE))
         { 
-            wifi_ap_record_t connected_ap = {0};
-            if (esp_wifi_sta_get_ap_info(&connected_ap) != ESP_OK)
-            {
-                continue;
-            }
-
-            /* Select from the actual AP so reconnects and network changes
-             * cannot leave packets targeting the previous drone. */
-            const char *server_address = CONFIG_UDP_SERVER_ADDRESS;
-            if (strlen((const char *)connected_ap.ssid) == strlen(esp_dorne_wifi_ssid) &&
-                strncmp((const char *)connected_ap.ssid, esp_dorne_wifi_ssid,
-                        strlen("ESP-DRONE_")) == 0)
-            {
-                server_address = CONFIG_ESP_DRONE_UDP_SERVER_ADDRESS;
-            }
-            dest_addr.sin_addr.s_addr = inet_addr(server_address);
+            const uint32_t target_ip = cached_udp_server_ip;
+            dest_addr.sin_addr.s_addr = target_ip != 0U
+                ? target_ip
+                : inet_addr(CONFIG_UDP_SERVER_ADDRESS);
 
             out_packet.data[out_packet.size] = udp_compute_checksum(out_packet.data, out_packet.size);
             out_packet.size += 1;
@@ -706,35 +737,47 @@ static void udp_server_tx_task(void *pvParameters)
             int err = sendto(udp_sock, out_packet.data, out_packet.size, 0, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
             if (err < 0) 
             {
-                vTaskDelay(pdMS_TO_TICKS(10));
-                 
+                vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
-            
-            #if 0
-            printf("\nSend size = %d checksum = %02X\n", out_packet.size, out_packet.data[out_packet.size - 1]);
-            for (size_t i = 0; i < out_packet.size; i++) {
-                printf("%02X ", out_packet.data[i]);
-            }
-            printf("\n");
-            #endif
         }
 
         udp_receive_crtp_packets();
     }
 }
 
+static void refresh_connected_ap_cache(void)
+{
+    wifi_ap_record_t connected_ap = {0};
+    const char *ssid_str = NULL;
+    if (esp_wifi_sta_get_ap_info(&connected_ap) == ESP_OK &&
+        connected_ap.ssid[0] != '\0') {
+        ssid_str = (const char *)connected_ap.ssid;
+    } else if (wifi.sta_config.ssid[0] != '\0') {
+        ssid_str = wifi.sta_config.ssid;
+    }
+
+    if (ssid_str != NULL) {
+        const bool is_esp_drone =
+            strncmp(ssid_str, "ESP-DRONE_", strlen("ESP-DRONE_")) == 0;
+        const bool is_tiny =
+            strncmp(ssid_str, "TINY-DRONE", 10) == 0;
+        connected_is_tiny_drone = is_tiny;
+        cached_udp_server_ip = inet_addr(is_esp_drone
+            ? CONFIG_ESP_DRONE_UDP_SERVER_ADDRESS
+            : CONFIG_UDP_SERVER_ADDRESS);
+        ESP_LOGI(WIFI_DIAG_TAG, "ap cache: ssid=%.32s is_tiny=%u",
+                 ssid_str, (unsigned)is_tiny);
+    } else {
+        connected_is_tiny_drone = false;
+        cached_udp_server_ip = inet_addr(CONFIG_UDP_SERVER_ADDRESS);
+        ESP_LOGW(WIFI_DIAG_TAG, "ap cache: ssid unknown");
+    }
+}
+
 static bool is_tiny_drone_ap_connected(void)
 {
-    if (!wifi_is_connected()) {
-        return false;
-    }
-    wifi_ap_record_t connected_ap = {0};
-    if (esp_wifi_sta_get_ap_info(&connected_ap) != ESP_OK) {
-        return false;
-    }
-    return strlen((const char *)connected_ap.ssid) == strlen(drone_wifi_ssid) &&
-           strncmp((const char *)connected_ap.ssid, drone_wifi_ssid, 10) == 0;
+    return udp_is_tiny_drone_ap();
 }
 
 static int open_drone_http_socket(uint32_t timeout_ms)
@@ -793,9 +836,9 @@ static int open_drone_http_socket(uint32_t timeout_ms)
     return sock;
 }
 
-static bool drone_http_post_cmd(uint8_t cmd)
+static bool drone_http_post_cmd_once(uint8_t cmd)
 {
-    int sock = open_drone_http_socket(400U);
+    int sock = open_drone_http_socket(600U);
     if (sock < 0) {
         return false;
     }
@@ -824,6 +867,18 @@ static bool drone_http_post_cmd(uint8_t cmd)
         }
     }
     close(sock);
+    return ok;
+}
+
+static bool drone_http_post_cmd(uint8_t cmd)
+{
+    bool ok = drone_http_post_cmd_once(cmd);
+    if (!ok) {
+        vTaskDelay(pdMS_TO_TICKS(40U));
+        ok = drone_http_post_cmd_once(cmd);
+    }
+    ESP_LOGI(WIFI_DIAG_TAG, "http cmd=%u ok=%u mode=%u",
+             (unsigned)cmd, (unsigned)ok, (unsigned)drone_flight_mode);
     return ok;
 }
 
@@ -916,8 +971,12 @@ static void format_motor_check_hint(uint8_t mc_flags,
                                     char *out,
                                     size_t out_size)
 {
-    static const char *const motor_pos[4] = {
-        "M1(RF)", "M2(RR)", "M3(LR)", "M4(LF)"
+    const bool en = sys_ui_is_english();
+    static const char *const motor_pos_zh[4] = {
+        "右前1号", "右后2号", "左后3号", "左前4号"
+    };
+    static const char *const motor_pos_en[4] = {
+        "FR M1", "RR M2", "RL M3", "FL M4"
     };
     int bad_count = 0;
     int first_idx = -1;
@@ -935,84 +994,58 @@ static void format_motor_check_hint(uint8_t mc_flags,
     }
 
     if (bad_count == 0) {
-        snprintf(out, out_size, "CHK OK: M1-M4 normal");
+        snprintf(out, out_size, en ? "Motor check OK: all 4 good" : "体检正常:四电机状态良好");
         return;
     }
 
     if (bad_count == 1 && first_idx >= 0) {
         if (first_flag == 3U) {
-            snprintf(out, out_size, "CHK %s no-spin! chk plug/prop", motor_pos[first_idx]);
+            snprintf(out, out_size,
+                     en ? "Motor err: %s no spin" : "体检异常:%s未转 查插头桨叶",
+                     en ? motor_pos_en[first_idx] : motor_pos_zh[first_idx]);
         } else if (first_flag == 2U) {
-            snprintf(out, out_size, "CHK %s load high! chk 2mm gap", motor_pos[first_idx]);
+            snprintf(out, out_size,
+                     en ? "Motor hint: %s drag/prop gap" : "体检提示:%s阻力大 查桨叶间距",
+                     en ? motor_pos_en[first_idx] : motor_pos_zh[first_idx]);
         } else {
-            snprintf(out, out_size, "CHK %s vib %umg! chk mount",
-                     motor_pos[first_idx], (unsigned)mc_vib[first_idx]);
+            (void)mc_vib;
+            snprintf(out, out_size,
+                     en ? "Motor hint: %s high vib" : "体检提示:%s振动偏大 查安装",
+                     en ? motor_pos_en[first_idx] : motor_pos_zh[first_idx]);
         }
         return;
     }
 
-    char list[32] = {0};
+    char list[24] = {0};
     size_t used = 0;
     for (int i = 0; i < 4; ++i) {
         const uint8_t flag = (uint8_t)((mc_flags >> (2 * i)) & 0x03U);
         if (flag == 0U) {
             continue;
         }
-        const char *tag = (flag == 3U) ? "stop" : ((flag == 2U) ? "load" : "vib");
         int n = snprintf(list + used, sizeof(list) - used,
-                         "%sM%d %s", used ? "," : "", i + 1, tag);
+                         en ? "%sM%d" : "%s%d", used ? "/" : "", i + 1);
         if (n <= 0 || used + (size_t)n >= sizeof(list)) {
             break;
         }
         used += (size_t)n;
     }
-    snprintf(out, out_size, "CHK WARN: %s", list);
+    snprintf(out, out_size,
+             en ? "Motor check: %s issue" : "体检提示:%s号电机异常 查桨叶", list);
 }
 
-static void format_yaw_advice_hint(float cmd_yaw,
-                                   float cmd_roll,
-                                   float cmd_pitch,
-                                   uint8_t mc_flags,
-                                   char *out,
-                                   size_t out_size)
-{
-    const uint8_t m1_flag = mc_flags & 0x03U;
-    const uint8_t m2_flag = (mc_flags >> 2) & 0x03U;
-    const uint8_t m3_flag = (mc_flags >> 4) & 0x03U;
-    const uint8_t m4_flag = (mc_flags >> 6) & 0x03U;
-
-    if (cmd_yaw > 0.0f) {
-        const bool m3_weak = (cmd_roll > 6500.0f && cmd_pitch < -11500.0f) || (m3_flag != 0U);
-        const bool m1_weak = (cmd_roll < -1500.0f && cmd_pitch > -3500.0f) || (m1_flag != 0U);
-        if (m3_weak) {
-            snprintf(out, out_size, "YAW CCW: chk M3(LR-B) 2mm/straight");
-        } else if (m1_weak) {
-            snprintf(out, out_size, "YAW CCW: chk M1(RF-B) 2mm/straight");
-        } else {
-            snprintf(out, out_size, "YAW CCW: chk M1/M3(B) gap/straight");
-        }
-    } else {
-        const bool m2_weak = (cmd_roll < -1500.0f && cmd_pitch < -11500.0f) || (m2_flag != 0U);
-        const bool m4_weak = (cmd_roll > 6500.0f && cmd_pitch > -3500.0f) || (m4_flag != 0U);
-        if (m2_weak) {
-            snprintf(out, out_size, "YAW CW: chk M2(RR-A) 2mm/straight");
-        } else if (m4_weak) {
-            snprintf(out, out_size, "YAW CW: chk M4(LF-A) 2mm/straight");
-        } else {
-            snprintf(out, out_size, "YAW CW: chk M2/M4(A) gap/straight");
-        }
-    }
-}
-
-static bool drone_http_poll_telemetry(uint8_t *last_mc_seq,
-                                      uint8_t *last_reason,
-                                      uint8_t *yaw_asym_streak,
-                                      bool *flight_yaw_warned,
-                                      bool check_cmd_recent,
-                                      bool suppress_stale_done)
+/* One-shot HTTP telemetry fetch used ONLY on initial connect (while locked)
+ * and after explicit ground motor-check / takeoff interlock check.
+ * NEVER polled during normal flight or FPV video streaming! */
+static bool drone_http_fetch_telemetry_once(uint8_t *out_mc_state,
+                                            bool show_check_result,
+                                            bool show_block_reason)
 {
     static char http_buf[1280];
-    int sock = open_drone_http_socket(380U);
+    if (out_mc_state != NULL) {
+        *out_mc_state = 0;
+    }
+    int sock = open_drone_http_socket(350U);
     if (sock < 0) {
         return false;
     }
@@ -1074,82 +1107,54 @@ static bool drone_http_poll_telemetry(uint8_t *last_mc_seq,
     }
     if (json_parse_int(body, "armedIdleMs", &idle_ms) && idle_ms >= 0) {
         drone_armed_idle_ms = (uint32_t)idle_ms;
+        drone_idle_expire_tick = idle_ms > 0
+            ? (xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)idle_ms))
+            : 0;
     }
-    drone_http_telem_seen = true;
 
-    long mc_seq = 0, mc_state = 0, mc_active = 0, mc_flags = 0;
+    long mc_seq = 0, mc_state = 0, mc_flags = 0;
     uint16_t mc_vib[4] = {0};
     (void)json_parse_int(body, "mcSeq", &mc_seq);
     (void)json_parse_int(body, "mcState", &mc_state);
-    (void)json_parse_int(body, "mcActive", &mc_active);
     (void)json_parse_int(body, "mcFlags", &mc_flags);
     (void)json_parse_u16_array4(body, "mcVib", mc_vib);
-
-    char hint[44] = {0};
-    if (mc_state == 1 || (drone_armed_idle_ms > 4900U && mc_state != 2)) {
-        if (mc_active >= 1 && mc_active <= 4) {
-            snprintf(hint, sizeof(hint), "CHECK M%ld/4...", mc_active);
-        } else {
-            snprintf(hint, sizeof(hint), "CHECK M1..M4...");
-        }
-        set_status_hint(hint, 0, true);
-    } else {
-        clear_live_status_hint();
+    if (out_mc_state != NULL) {
+        *out_mc_state = (uint8_t)mc_state;
     }
 
-    if (mc_state == 2 && mc_seq > 0 && (uint8_t)mc_seq != *last_mc_seq) {
-        *last_mc_seq = (uint8_t)mc_seq;
-        if (!suppress_stale_done) {
-            format_motor_check_hint((uint8_t)mc_flags, mc_vib, hint, sizeof(hint));
-            set_status_hint(hint, DRONE_HTTP_HINT_DURATION_MS, false);
-        }
+    if (show_check_result && mc_state == 2 && mc_seq > 0) {
+        char hint[64] = {0};
+        format_motor_check_hint((uint8_t)mc_flags, mc_vib, hint, sizeof(hint));
+        set_status_hint(hint, DRONE_HTTP_HINT_DURATION_MS, false);
     }
 
-    const uint8_t cur_reason = drone_poshold_reason;
-    if (cur_reason != *last_reason) {
-        *last_reason = cur_reason;
-        if (cur_reason == 15U) {
-            set_status_hint("WARN: motor/prop fault! chk A/B prop",
+    if (show_block_reason &&
+        (drone_poshold_phase == DRONE_POSHOLD_PHASE_GROUND ||
+         drone_poshold_phase == DRONE_POSHOLD_PHASE_ESTOP)) {
+        takeoff_inflight_until_tick = 0;
+        const bool en = sys_ui_is_english();
+        const uint8_t r = drone_poshold_reason;
+        if (r == 5U) {
+            set_status_hint(en ? "Low battery - charge first" : "电量过低,请充电后再起飞",
+                            DRONE_HTTP_SHORT_HINT_MS, false);
+        } else if (r == 6U) {
+            set_status_hint(en ? "Drone tilted - place level" : "机身倾斜过大,请放平后再试",
+                            DRONE_HTTP_SHORT_HINT_MS, false);
+        } else if (r == 7U || r == 13U) {
+            set_status_hint(en ? "Bottom range sensor fault" : "底部测距传感器异常",
+                            DRONE_HTTP_SHORT_HINT_MS, false);
+        } else if (r == 8U) {
+            set_status_hint(en ? "Optical flow sensor fault" : "底部光流传感器异常",
+                            DRONE_HTTP_SHORT_HINT_MS, false);
+        } else if (r == 14U) {
+            set_status_hint(en ? "Too high - place on ground" : "离地过高,请放平地面起飞",
+                            DRONE_HTTP_SHORT_HINT_MS, false);
+        } else if (r == 15U) {
+            set_status_hint(en ? "Prop/motor fault - check CW/CCW" : "桨叶或电机异常,请检查正反桨",
                             DRONE_HTTP_HINT_DURATION_MS, false);
-        } else if (check_cmd_recent && drone_poshold_phase == DRONE_POSHOLD_PHASE_GROUND) {
-            if (cur_reason == 5U) {
-                set_status_hint("WARN: low battery", DRONE_HTTP_SHORT_HINT_MS, false);
-            } else if (cur_reason == 6U) {
-                set_status_hint("WARN: tilt high, level drone", DRONE_HTTP_SHORT_HINT_MS, false);
-            } else if (cur_reason == 7U || cur_reason == 13U) {
-                set_status_hint("WARN: ToF sensor error", DRONE_HTTP_SHORT_HINT_MS, false);
-            } else if (cur_reason == 8U) {
-                set_status_hint("WARN: Flow sensor error", DRONE_HTTP_SHORT_HINT_MS, false);
-            } else if (cur_reason == 14U) {
-                set_status_hint("WARN: height >0.45m, put on floor", DRONE_HTTP_SHORT_HINT_MS, false);
-            } else if (cur_reason == 16U) {
-                set_status_hint("WARN: baro init, wait 1s", DRONE_HTTP_SHORT_HINT_MS, false);
-            }
-        }
-    }
-
-    if (drone_poshold_phase == DRONE_POSHOLD_PHASE_GROUND ||
-        drone_poshold_phase == DRONE_POSHOLD_PHASE_SPINUP) {
-        *yaw_asym_streak = 0;
-        *flight_yaw_warned = false;
-    } else if (drone_poshold_phase == DRONE_POSHOLD_PHASE_HOVER && !(*flight_yaw_warned)) {
-        float cmd_roll = 0.0f, cmd_pitch = 0.0f, cmd_yaw = 0.0f;
-        if (sys_yaw_is_locked() &&
-            json_parse_float(body, "cmdYaw", &cmd_yaw) &&
-            fabsf(cmd_yaw) >= 18500.0f) {
-            (void)json_parse_float(body, "cmdRoll", &cmd_roll);
-            (void)json_parse_float(body, "cmdPitch", &cmd_pitch);
-            if (*yaw_asym_streak < 10U) {
-                (*yaw_asym_streak)++;
-            }
-            if (*yaw_asym_streak >= 2U) {
-                *flight_yaw_warned = true;
-                format_yaw_advice_hint(cmd_yaw, cmd_roll, cmd_pitch,
-                                       (uint8_t)mc_flags, hint, sizeof(hint));
-                set_status_hint(hint, DRONE_HTTP_HINT_DURATION_MS, false);
-            }
-        } else {
-            *yaw_asym_streak = 0;
+        } else if (r == 16U) {
+            set_status_hint(en ? "Barometer init - wait 1s" : "气压计初始化中,静置1秒重试",
+                            DRONE_HTTP_SHORT_HINT_MS, false);
         }
     }
 
@@ -1160,71 +1165,94 @@ static void drone_http_task(void *pvParameters)
 {
     bool was_connected = false;
     bool initial_synced = false;
-    uint8_t last_mc_seq = 0;
-    uint8_t last_reason = 0;
-    uint8_t yaw_asym_streak = 0;
-    bool flight_yaw_warned = false;
-    TickType_t last_poll_tick = 0;
-    TickType_t fast_poll_until_tick = 0;
+    uint8_t sync_attempts = 0;
 
     while (1) {
         if (!is_tiny_drone_ap_connected()) {
             was_connected = false;
             initial_synced = false;
-            last_mc_seq = 0;
-            last_reason = 0;
-            yaw_asym_streak = 0;
-            flight_yaw_warned = false;
-            fast_poll_until_tick = 0;
+            sync_attempts = 0;
             if (drone_cmd_queue != NULL) {
                 xQueueReset(drone_cmd_queue);
             }
-            vTaskDelay(pdMS_TO_TICKS(150));
+            vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
 
         if (!was_connected) {
             was_connected = true;
             initial_synced = false;
-            last_poll_tick = 0;
+            sync_attempts = 0;
         }
 
+        /* Sync flightMode once immediately after connecting (while controller is
+         * still on the Unlock screen, before video streaming starts). Never block
+         * pending user commands! */
+        if (!initial_synced &&
+            uxQueueMessagesWaiting(drone_cmd_queue) == 0U &&
+            sync_attempts < 3U) {
+            sync_attempts++;
+            if (drone_http_fetch_telemetry_once(NULL, false, false)) {
+                initial_synced = true;
+                ESP_LOGI(WIFI_DIAG_TAG, "initial telemetry synced: mode=%u phase=%u",
+                         (unsigned)drone_flight_mode, (unsigned)drone_poshold_phase);
+            }
+        }
+
+        /* Block strictly on user command events: ZERO periodic TCP polling during
+         * flight and video streaming so 2.4 GHz UDP video never stutters! */
         uint8_t cmd = 0;
-        if (xQueueReceive(drone_cmd_queue, &cmd, pdMS_TO_TICKS(50)) == pdTRUE) {
-            if (cmd == DRONE_POSHOLD_CMD_ARM_IDLE && drone_armed_idle_ms == 0U) {
-                set_status_hint("CHECK starting...", 2500U, false);
-            }
-            const bool posted = drone_http_post_cmd(cmd);
-            if (!posted && cmd == DRONE_POSHOLD_CMD_ARM_IDLE) {
-                set_status_hint("WARN: check unsupported on fw", 3000U, false);
-            }
-            fast_poll_until_tick = xTaskGetTickCount() + pdMS_TO_TICKS(7500U);
-            (void)drone_http_poll_telemetry(&last_mc_seq, &last_reason,
-                                            &yaw_asym_streak, &flight_yaw_warned,
-                                            true, false);
-            initial_synced = true;
-            last_poll_tick = xTaskGetTickCount();
+        const TickType_t wait_ticks = (initial_synced || sync_attempts >= 3U)
+            ? pdMS_TO_TICKS(500)
+            : pdMS_TO_TICKS(250);
+        if (xQueueReceive(drone_cmd_queue, &cmd, wait_ticks) != pdTRUE) {
             continue;
         }
 
-        const TickType_t now = xTaskGetTickCount();
-        const bool fast_poll =
-            !initial_synced ||
-            drone_armed_idle_ms > 0U ||
-            drone_poshold_phase == DRONE_POSHOLD_PHASE_SPINUP ||
-            drone_poshold_phase == DRONE_POSHOLD_PHASE_TAKEOFF ||
-            drone_poshold_phase == DRONE_POSHOLD_PHASE_LANDING ||
-            ((int32_t)(fast_poll_until_tick - now) > 0);
-        const uint32_t poll_interval_ms = fast_poll ? 350U : 1500U;
-
-        if (!initial_synced || (now - last_poll_tick) >= pdMS_TO_TICKS(poll_interval_ms)) {
-            const bool recent_cmd = ((int32_t)(fast_poll_until_tick - now) > 0);
-            if (drone_http_poll_telemetry(&last_mc_seq, &last_reason,
-                                          &yaw_asym_streak, &flight_yaw_warned,
-                                          recent_cmd, !initial_synced)) {
-                initial_synced = true;
+        if (cmd == DRONE_POSHOLD_CMD_ARM_IDLE) {
+            const bool en = sys_ui_is_english();
+            const bool starting = (udp_get_drone_armed_idle_ms() > 0U);
+            if (starting) {
+                set_status_hint(en ? "Motor check... keep level" : "正在电机体检,请保持机身静置...",
+                                2400U, false);
             }
-            last_poll_tick = xTaskGetTickCount();
+            const bool posted = drone_http_post_cmd(cmd);
+            if (!posted) {
+                drone_idle_expire_tick = 0;
+                drone_armed_idle_ms = 0;
+                set_status_hint(en ? "Motor check not supported" : "当前无人机固件不支持电机体检",
+                                3000U, false);
+                continue;
+            }
+            if (starting) {
+                /* Wait quietly for the 1.56s ground motor check to finish, then read result once. */
+                vTaskDelay(pdMS_TO_TICKS(1750U));
+                uint8_t mc_state = 0;
+                (void)drone_http_fetch_telemetry_once(&mc_state, true, true);
+                if (mc_state == 1U) {
+                    vTaskDelay(pdMS_TO_TICKS(450U));
+                    (void)drone_http_fetch_telemetry_once(&mc_state, true, true);
+                }
+            } else {
+                set_status_hint(NULL, 0, false);
+            }
+        } else if (cmd == DRONE_POSHOLD_CMD_TAKEOFF) {
+            const bool posted = drone_http_post_cmd(cmd);
+            if (!posted) {
+                takeoff_inflight_until_tick = 0;
+                set_status_hint(sys_ui_is_english()
+                                    ? "Takeoff cmd failed - retry"
+                                    : "起飞指令未响应,请重试",
+                                2500U, false);
+                continue;
+            }
+            /* Single ground interlock check 320ms later only if still on ground. */
+            vTaskDelay(pdMS_TO_TICKS(320U));
+            if (!drone_altitude_holding) {
+                (void)drone_http_fetch_telemetry_once(NULL, false, true);
+            }
+        } else {
+            (void)drone_http_post_cmd(cmd);
         }
     }
 }
@@ -1268,7 +1296,9 @@ void wifi_task(void *pvParameter)
     drone_cmd_queue = xQueueCreate(8, sizeof(uint8_t));
    
     xTaskCreate(udp_server_tx_task, "udp_tx", 2048, NULL, 8, NULL);
-    xTaskCreate(drone_http_task, "drone_http", 3072, NULL, 4, NULL);
+    /* Must preempt jpeg_decoder_task (prio 1) immediately on user takeoff/land/check commands;
+     * stays 100% blocked on drone_cmd_queue during normal flight and video streaming. */
+    xTaskCreate(drone_http_task, "drone_http", 3072, NULL, 5, NULL);
 
     wifi_start_scan_and_connect();  
     
@@ -1310,21 +1340,20 @@ void wifi_task(void *pvParameter)
             uint16_t sta_number = 0;
             wifi_ap_record_t *ap_list_buffer = NULL;
 
-            wifi_scan_done_ap_t ap_temp[WIFI_STA_SCAN_MAX_CNT]={0};
-
             wifi_diag_api("esp_wifi_scan_get_ap_num", esp_wifi_scan_get_ap_num(&sta_number));
             const unsigned found_count = sta_number;
 
-            if (sta_number > WIFI_STA_SCAN_MAX_CNT)
-                sta_number = WIFI_STA_SCAN_MAX_CNT;
+            if (sta_number > 48U)
+                sta_number = 48U;
     
-            ap_list_buffer = malloc(sta_number * sizeof(wifi_ap_record_t));
+            ap_list_buffer = (sta_number > 0U)
+                ? malloc(sta_number * sizeof(wifi_ap_record_t))
+                : NULL;
             const bool records_allocated = ap_list_buffer != NULL;
             
             if (ap_list_buffer != NULL) 
             { 
                 memset(ap_list_buffer, 0, sta_number * sizeof(wifi_ap_record_t));
-                memset(ap_temp, 0, sizeof(wifi_scan_done_ap_t)*sta_number);
 
                 const esp_err_t records_result = esp_wifi_scan_get_ap_records(&sta_number, ap_list_buffer);
                 wifi_diag_api("esp_wifi_scan_get_ap_records", records_result);
@@ -1334,7 +1363,6 @@ void wifi_task(void *pvParameter)
 
                     for (uint16_t i=0; i<sta_number; i++) 
                     {
-                        wifi_scan_done_ap_t *p_ap = &ap_temp[i];
                         wifi_ap_record_t *p_record = &ap_list_buffer[i];
     
                         if (!string_has_content((const char *)p_record->ssid))
@@ -1347,17 +1375,6 @@ void wifi_task(void *pvParameter)
                             continue;
                         } 
 
-                        #if 0
-                        if (strlen((char *)p_record->ssid) != strlen(drone_wifi_ssid))
-                        { 
-                            continue;
-                        } 
-
-                        if (strncmp(drone_wifi_ssid, (char *)p_record->ssid, 10))
-                        { 
-                            continue;
-                        } 
-                        #else
                         if ((strlen((char *)p_record->ssid) != strlen(drone_wifi_ssid)) 
                             && (strlen((char *)p_record->ssid) != strlen(esp_dorne_wifi_ssid)))
                         { 
@@ -1369,11 +1386,9 @@ void wifi_task(void *pvParameter)
                         { 
                             continue;
                         } 
-                        #endif
 
-                        strlcpy(p_ap->ssid, (char *)p_record->ssid, sizeof(p_record->ssid)); 
-                        p_ap->rssi = p_record->rssi; 
-    
+                        char matched_ssid[MAX_LEN_SSID] = {0};
+                        strlcpy(matched_ssid, (char *)p_record->ssid, sizeof(matched_ssid));
                         valid_cnt++;
     
                         if (valid_cnt)
@@ -1383,11 +1398,11 @@ void wifi_task(void *pvParameter)
                                      (unsigned)p_record->authmode);
                             if (!strncmp(drone_wifi_ssid, (char *)p_record->ssid, 10))
                             {
-                                wifi_connect(p_ap->ssid, drone_wifi_pwd); 
+                                wifi_connect(matched_ssid, drone_wifi_pwd); 
                             }
                             else
                             {
-                                wifi_connect(p_ap->ssid, "12345678"); 
+                                wifi_connect(matched_ssid, "12345678"); 
                             } 
 
                             wifi.last_connect_time = xTaskGetTickCount(); 
@@ -1417,6 +1432,7 @@ void wifi_task(void *pvParameter)
         else if (_bits & WIFI_STA_DISCONNECTED) 
         {   
             wifi.sta_status = WF_DISCONNECTED;
+            connected_is_tiny_drone = false;
             if (ota_server)
             {
                 stop_web_ota_server(ota_server);
@@ -1430,6 +1446,7 @@ void wifi_task(void *pvParameter)
         }  
         else if (_bits & WIFI_GOT_IP) 
         {   
+            refresh_connected_ap_cache();
             wifi.sta_status = WF_CONNECTED; 
             wifi.reconnect_count = 0;  
 

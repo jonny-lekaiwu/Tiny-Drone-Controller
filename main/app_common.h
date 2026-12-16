@@ -73,13 +73,33 @@ typedef enum
   ROTATION_MAX,
 }rotation_t;
 
+typedef enum
+{
+  UI_LANG_ZH = 0,
+  UI_LANG_EN = 1,
+  UI_LANG_MAX,
+} ui_lang_t;
+
+typedef enum
+{
+  YAW_CFG_AUTO = 0, /* 未设置默认: 自稳/定高关闭转向, 定点定高开启转向 */
+  YAW_CFG_ON   = 1, /* 始终开启转向 */
+  YAW_CFG_OFF  = 2, /* 始终关闭转向 */
+  YAW_CFG_MAX,
+} yaw_cfg_t;
+
+#define SYS_CFG_FLAG_USER_SAVED   (1U << 0)
+
 typedef struct 
 {
   float roll_trim;
   float pitch_trim;
   uint8_t rotation;
   uint8_t carefree;
-  uint8_t reserved[62];
+  uint8_t language;
+  uint8_t yaw_cfg;
+  uint8_t cfg_flags;
+  uint8_t reserved[59];
 }sys_cfg_t;
 
 #define SYS_KEY_CLICKED         BIT1  
