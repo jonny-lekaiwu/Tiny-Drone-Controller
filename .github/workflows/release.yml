@@ -1,0 +1,123 @@
+name: Publish Tiny-Drone-Controller Firmware Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v00.01.02)"
+        required: true
+        default: "v00.01.02"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build ESP32-C3 firmware with ESP-IDF v5.5.3
+        run: |
+          set -euo pipefail
+          VER="$(tr -d '[:space:]' < version.txt)"
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          if [ "v${VER}" != "${TAG}" ]; then
+            echo "::error::Tag ${TAG} does not match version.txt (${VER})"
+            exit 1
+          fi
+
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/project" \
+            -w /project \
+            espressif/idf:v5.5.3 \
+            idf.py build
+
+      - name: Verify firmware binaries and prepare release assets
+        id: prep
+        run: |
+          set -euo pipefail
+          VER="$(tr -d '[:space:]' < version.txt)"
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+
+          sudo chown -R "$(id -u):$(id -g)" build flash_all.bin
+
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+
+          ver = pathlib.Path("version.txt").read_text(encoding="utf-8").strip()
+
+          merged = pathlib.Path("flash_all.bin").read_bytes()
+          if len(merged) < 0x10070 or merged[0] != 0xE9 or merged[0x10000] != 0xE9:
+              raise SystemExit("flash_all.bin is not a valid merged ESP32-C3 flash image")
+          chip_id = int.from_bytes(merged[12:14], "little")
+          if chip_id != 5:
+              raise SystemExit(f"Expected ESP32-C3 chip_id=5, got {chip_id}")
+          magic = int.from_bytes(merged[0x10020:0x10024], "little")
+          if magic != 0xABCD5432:
+              raise SystemExit("flash_all.bin missing esp_app_desc_t magic")
+          emb_ver = merged[0x10030:0x10050].split(b"\x00", 1)[0].decode("utf-8")
+          emb_proj = merged[0x10050:0x10070].split(b"\x00", 1)[0].decode("utf-8")
+          if emb_ver != ver or emb_proj != "drone_control":
+              raise SystemExit(f"Unexpected descriptor project={emb_proj!r} version={emb_ver!r}")
+          print(f"Verified flash_all.bin: project={emb_proj} version={emb_ver} size={len(merged)} sha256={hashlib.sha256(merged).hexdigest()}")
+
+          ota = pathlib.Path("build/drone_control.bin").read_bytes()
+          if len(ota) < 0x70 or ota[0] != 0xE9 or int.from_bytes(ota[32:36], "little") != 0xABCD5432:
+              raise SystemExit("build/drone_control.bin is not a valid standalone OTA image")
+          print(f"Verified drone_control.bin: size={len(ota)} sha256={hashlib.sha256(ota).hexdigest()}")
+          PY
+
+          FLASH_ASSET="Tiny-Drone-Controller-${VER}-flash_all.bin"
+          OTA_ASSET="Tiny-Drone-Controller-${VER}-ota.bin"
+          cp flash_all.bin "${FLASH_ASSET}"
+          cp build/drone_control.bin "${OTA_ASSET}"
+
+          cat > release_notes.md <<EOF
+          - 适配 01.00.05 定点与定高起降操控及状态显示
+          - 新增解锁后地面长按触发电机体检与轻度提示
+
+          附件说明：
+          - \`${FLASH_ASSET}\`：完整烧录包（烧录地址 \`0x0\`，用于串口或官网一键烧录）
+          - \`${OTA_ASSET}\`：网页 OTA 升级包（连接无人机热点后通过遥控器网页升级）
+          EOF
+          sed -i 's/^          //' release_notes.md
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "flash_asset=${FLASH_ASSET}" >> "$GITHUB_OUTPUT"
+          echo "ota_asset=${OTA_ASSET}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.prep.outputs.tag }}"
+          VER="${{ steps.prep.outputs.ver }}"
+          FLASH_ASSET="${{ steps.prep.outputs.flash_asset }}"
+          OTA_ASSET="${{ steps.prep.outputs.ota_asset }}"
+
+          for rel_id in $(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${TAG}\" or .name == \"Tiny-Drone-Controller 固件 ${VER}\") | .id"); do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${rel_id}"
+          done
+          gh release create "${TAG}" "${FLASH_ASSET}" "${OTA_ASSET}" \
+            --verify-tag \
+            --latest \
+            --title "Tiny-Drone-Controller 固件 ${VER}" \
+            --notes-file release_notes.md

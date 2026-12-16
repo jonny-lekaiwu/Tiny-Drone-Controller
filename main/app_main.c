@@ -322,6 +322,49 @@ uint16_t thrust_value_round(uint16_t input)
 #endif
 }
 
+#define ALT_HOLD_THRUST_CENTER           32767U
+#define ASSISTED_STICK_CENTER_LOW        1750U
+#define ASSISTED_STICK_CENTER_HIGH       2450U
+#define ASSISTED_DESCEND_OUTPUT_MIN      1000U
+#define ASSISTED_DESCEND_OUTPUT_MAX      29400U
+#define ASSISTED_ASCEND_OUTPUT_MIN       36150U
+#define ASSISTED_ASCEND_OUTPUT_MAX       65535U
+
+static volatile bool assisted_neutral_latch = false;
+
+static uint16_t thrust_value_assisted(uint16_t input)
+{
+    if (input >= 60000U || input <= THROTTLE_INPUT_MIN)
+    {
+        return 0U;
+    }
+
+    if (input < ASSISTED_STICK_CENTER_LOW)
+    {
+        return map_throttle_segment(input,
+                                    THROTTLE_INPUT_MIN,
+                                    ASSISTED_STICK_CENTER_LOW,
+                                    ASSISTED_DESCEND_OUTPUT_MIN,
+                                    ASSISTED_DESCEND_OUTPUT_MAX);
+    }
+
+    if (input <= ASSISTED_STICK_CENTER_HIGH)
+    {
+        return ALT_HOLD_THRUST_CENTER;
+    }
+
+    if (input >= THROTTLE_INPUT_MAX)
+    {
+        return ASSISTED_ASCEND_OUTPUT_MAX;
+    }
+
+    return map_throttle_segment(input,
+                                ASSISTED_STICK_CENTER_HIGH,
+                                THROTTLE_INPUT_MAX,
+                                ASSISTED_ASCEND_OUTPUT_MIN,
+                                ASSISTED_ASCEND_OUTPUT_MAX);
+}
+
 bool sys_yaw_is_locked(void)
 {
     return yaw_locked;
@@ -353,29 +396,40 @@ static float constrain_float(float value, float min_value, float max_value)
 
 static void update_drone_packet(CRTPPacket *pack)
 {
+    const uint8_t flight_mode = udp_get_drone_flight_mode();
+    const bool is_poshold = (flight_mode == DRONE_FLIGHT_MODE_POSHOLD);
+    const bool is_assisted = (flight_mode == DRONE_FLIGHT_MODE_ALTHOLD || is_poshold);
+    const bool effective_carefree = (!is_poshold && sys_cfg.carefree != 0U);
+    const float roll_trim = is_poshold ? 0.0f : sys_cfg.roll_trim;
+    const float pitch_trim = is_poshold ? 0.0f : sys_cfg.pitch_trim;
+
     pack->size = sizeof(struct crtp_data_t)+1; 
     pack->header = CRTP_HEADER(CRTP_PORT_SETPOINT, 0x00); 
-    pack->reserved = sys_cfg.carefree;
+    pack->reserved = effective_carefree ? 1U : 0U;
     struct crtp_data_t *out_values = (struct crtp_data_t *)pack->data;
-        
-    #if 0
-    out_values->roll = joy_control.x;
-    out_values->pitch = joy_control.y; 
-    #else
-    out_values->roll = constrain_float(joy_control.x + sys_cfg.roll_trim, -MAX_ROLL_ANGLE, MAX_ROLL_ANGLE);
-    out_values->pitch = constrain_float(joy_control.y + sys_cfg.pitch_trim, -MAX_PITCH_ANGLE, MAX_PITCH_ANGLE);
-    #endif
 
-    if (!sys_cfg.carefree)
+    out_values->roll = constrain_float(joy_control.x + roll_trim, -MAX_ROLL_ANGLE, MAX_ROLL_ANGLE);
+    out_values->pitch = constrain_float(joy_control.y + pitch_trim, -MAX_PITCH_ANGLE, MAX_PITCH_ANGLE);
+
+    if (!effective_carefree)
     {
-        out_values->yaw = yaw_locked?0:constrain_float(joy_thrust.x, -XMODE_MAX_YAW_ANGLE, XMODE_MAX_YAW_ANGLE); 
+        out_values->yaw = yaw_locked ? 0 : constrain_float(joy_thrust.x, -XMODE_MAX_YAW_ANGLE, XMODE_MAX_YAW_ANGLE); 
     }
     else
     {
-        out_values->yaw = yaw_locked?0:joy_thrust.x; 
+        out_values->yaw = yaw_locked ? 0 : joy_thrust.x; 
     } 
 
-    out_values->thrust = thrust_value_round(joy_thrust.y_raw); 
+    if (is_assisted)
+    {
+        out_values->thrust = assisted_neutral_latch
+            ? ALT_HOLD_THRUST_CENTER
+            : thrust_value_assisted(joy_thrust.y_raw);
+    }
+    else
+    {
+        out_values->thrust = thrust_value_round(joy_thrust.y_raw);
+    }
 }
 
 static void update_land_packet(CRTPPacket *pack)
@@ -550,7 +604,7 @@ const uint8_t font16_table [] =
     0x20,0x5A,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,/*"~",94*/
 };
 
-#define LCD_TEXT_SLOT_NUM  8
+#define LCD_TEXT_SLOT_NUM  12
 
 typedef struct
 {
@@ -1134,7 +1188,7 @@ static esp_err_t jpeg_decode_to_lcd(
     {
         snprintf(frame_text, sizeof(frame_text), "Waiting for unlocking");
     }
-    else
+    else if (!udp_get_status_hint(frame_text, sizeof(frame_text)))
     {
         const uint32_t fps = video_display_fps_x10;
         if (fps > 0)
@@ -1171,10 +1225,21 @@ static esp_err_t jpeg_decode_to_lcd(
         }
     }
 
+    const uint8_t frame_flight_mode = udp_get_drone_flight_mode();
     const bool show_yaw_locked =
         frame_sys_state == S_FREE_CONTROL && yaw_locked;
-    const bool show_carefree =
-        frame_sys_state == S_FREE_CONTROL && sys_cfg.carefree;
+    const char *right_mode_text = "";
+    if (frame_sys_state == S_FREE_CONTROL)
+    {
+        if (frame_flight_mode == DRONE_FLIGHT_MODE_POSHOLD)
+        {
+            right_mode_text = "poshold";
+        }
+        else if (sys_cfg.carefree)
+        {
+            right_mode_text = "carefree";
+        }
+    }
 
     const uint8_t flip_flags = camera_flip_current();
     const bool flip_enabled = (flip_flags & CAMERA_FLIP_ENABLED) != 0;
@@ -1307,7 +1372,7 @@ static esp_err_t jpeg_decode_to_lcd(
                                  "yawlocked");
             }
 
-            if (show_carefree)
+            if (right_mode_text[0] != '\0')
             {
                 lcd_set_text_osd(fb,
                                  info.width,
@@ -1315,7 +1380,7 @@ static esp_err_t jpeg_decode_to_lcd(
                                  display_y,
                                  LCD_CAREFREE_TEXT_X,
                                  LCD_FLIGHT_MODE_TEXT_Y,
-                                 "carefree");
+                                 right_mode_text);
             }
         }
 
@@ -2182,6 +2247,13 @@ static void cmd_tx_task(void *pvParameters)
          * rectangle would cover part of the image. */
         if (lcd_ready && sys_state == S_FREE_CONTROL && !video_frame_is_active())
         {
+            char top_hint[64] = "";
+            if (!udp_get_status_hint(top_hint, sizeof(top_hint)) && wf_is_connected)
+            {
+                snprintf(top_hint, sizeof(top_hint), "Waiting Video...");
+            }
+            lcd_set_text_pos(0, LCD_STATUS_TEXT_Y, top_hint);
+
             char battery_text[16] = "";
             if (wf_is_connected)
             {
@@ -2217,14 +2289,26 @@ static void cmd_tx_task(void *pvParameters)
                              altitude_text);
 
             const bool show_flight_state = sys_state == S_FREE_CONTROL;
+            const uint8_t cur_flight_mode = udp_get_drone_flight_mode();
+            const char *right_mode_text = "";
+            if (show_flight_state)
+            {
+                if (cur_flight_mode == DRONE_FLIGHT_MODE_POSHOLD)
+                {
+                    right_mode_text = "poshold";
+                }
+                else if (sys_cfg.carefree)
+                {
+                    right_mode_text = "carefree";
+                }
+            }
             lcd_set_text_pos(LCD_YAW_LOCK_TEXT_X,
                              LCD_FLIGHT_MODE_TEXT_Y,
                              show_flight_state && yaw_locked ?
                                  "yawlocked" : "");
             lcd_set_text_pos(LCD_CAREFREE_TEXT_X,
                              LCD_FLIGHT_MODE_TEXT_Y,
-                             show_flight_state && sys_cfg.carefree ?
-                                 "carefree" : "");
+                             right_mode_text);
         }
 
         /* Always consume every key event. The current system state decides
@@ -2547,20 +2631,123 @@ static void cmd_tx_task(void *pvParameters)
 
             case S_FREE_CONTROL:
             {   
+                static bool stick_takeoff_ready = false;
+                static bool latch_stick_started_low = false;
+                static TickType_t neutral_latch_tick = 0;
+                static TickType_t last_auto_takeoff_tick = 0;
+                static TickType_t last_estop_clear_tick = 0;
+
+                const bool is_assisted = udp_is_drone_assisted_mode();
+                const bool is_airborne = udp_is_drone_airborne();
+                const uint16_t raw_assisted_thrust = thrust_value_assisted(joy_thrust.y_raw);
+
+                if (!is_assisted)
+                {
+                    assisted_neutral_latch = false;
+                    stick_takeoff_ready = false;
+                }
+                else
+                {
+                    if (assisted_neutral_latch)
+                    {
+                        if (!latch_stick_started_low || raw_assisted_thrust >= 31000U)
+                        {
+                            /* Pilot raised the physical throttle stick into/above neutral: hand over. */
+                            assisted_neutral_latch = false;
+                        }
+                        else if ((now - neutral_latch_tick) >= pdMS_TO_TICKS(1500U) &&
+                                 !is_airborne &&
+                                 udp_get_drone_armed_idle_ms() == 0U)
+                        {
+                            assisted_neutral_latch = false;
+                        }
+                    }
+
+                    if (!is_airborne &&
+                        udp_get_drone_poshold_phase() == DRONE_POSHOLD_PHASE_ESTOP &&
+                        joy_thrust.y_raw <= THROTTLE_INPUT_MIN + 20U &&
+                        (now - last_estop_clear_tick) >= pdMS_TO_TICKS(1500U))
+                    {
+                        last_estop_clear_tick = now;
+                        (void)udp_request_poshold_cmd(DRONE_POSHOLD_CMD_CLEAR_ESTOP);
+                    }
+
+                    if (!is_airborne && raw_assisted_thrust <= 35000U)
+                    {
+                        stick_takeoff_ready = true;
+                    }
+                    else if (is_airborne)
+                    {
+                        stick_takeoff_ready = false;
+                    }
+
+                    if (!is_airborne &&
+                        stick_takeoff_ready &&
+                        raw_assisted_thrust >= 39500U &&
+                        udp_get_drone_armed_idle_ms() == 0U &&
+                        udp_get_drone_poshold_phase() != DRONE_POSHOLD_PHASE_ESTOP &&
+                        (now - last_auto_takeoff_tick) >= pdMS_TO_TICKS(800U))
+                    {
+                        stick_takeoff_ready = false;
+                        assisted_neutral_latch = false;
+                        last_auto_takeoff_tick = now;
+                        (void)udp_request_poshold_cmd(DRONE_POSHOLD_CMD_TAKEOFF);
+                    }
+                }
+
                 if (key_bits & SYS_KEY_CLICKED)
                 {
                     yaw_locked = !yaw_locked;
                 }
 
+                if ((key_bits & SYS_KEY_LONG_PRESSED) && wf_is_connected && !is_airborne)
+                {
+                    if (is_assisted && udp_get_drone_armed_idle_ms() == 0U)
+                    {
+                        assisted_neutral_latch = true;
+                        latch_stick_started_low = (raw_assisted_thrust < 31000U);
+                        neutral_latch_tick = now;
+                        update_drone_packet(&drone_packet);
+                        udp_send_data(drone_packet.raw, drone_packet.size + 1);
+                    }
+                    else if (udp_get_drone_armed_idle_ms() > 0U)
+                    {
+                        assisted_neutral_latch = false;
+                    }
+                    (void)udp_request_poshold_cmd(DRONE_POSHOLD_CMD_ARM_IDLE);
+                }
+
                 if (key_bits & SYS_KEY_DOUBLE_CLICKED)
                 {
-                    landing = !landing;
-                    //printf("landing:%d\r\n", landing);
-
-                    if (landing)
+                    if (wf_is_connected && is_assisted)
                     {
-                        update_land_packet(&drone_packet);
-                        udp_send_data(drone_packet.raw, drone_packet.size + 1);
+                        if (is_airborne)
+                        {
+                            assisted_neutral_latch = false;
+                            landing = true;
+                            (void)udp_request_poshold_cmd(DRONE_POSHOLD_CMD_LAND);
+                            update_land_packet(&drone_packet);
+                            udp_send_data(drone_packet.raw, drone_packet.size + 1);
+                        }
+                        else
+                        {
+                            landing = false;
+                            assisted_neutral_latch = true;
+                            latch_stick_started_low = (raw_assisted_thrust < 31000U);
+                            neutral_latch_tick = now;
+                            update_drone_packet(&drone_packet);
+                            udp_send_data(drone_packet.raw, drone_packet.size + 1);
+                            (void)udp_request_poshold_cmd(DRONE_POSHOLD_CMD_TAKEOFF);
+                        }
+                    }
+                    else
+                    {
+                        landing = !landing;
+                        if (landing)
+                        {
+                            update_land_packet(&drone_packet);
+                            udp_send_data(drone_packet.raw, drone_packet.size + 1);
+                        }
                     }
                 }
 
@@ -2568,6 +2755,8 @@ static void cmd_tx_task(void *pvParameters)
 
                 if (!wf_is_connected)
                 {
+                    assisted_neutral_latch = false;
+                    stick_takeoff_ready = false;
                     _sys_lock(0);
                     system_state = S_DISCONNECTED;
                     _sys_unlock();

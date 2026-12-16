@@ -113,6 +113,23 @@ typedef struct
     esp_netif_t * netif_sta;
 }wifi_data_t;
 
+#define DRONE_FLIGHT_MODE_STABILIZE      0U
+#define DRONE_FLIGHT_MODE_ALTHOLD        1U
+#define DRONE_FLIGHT_MODE_POSHOLD        2U
+
+#define DRONE_POSHOLD_PHASE_GROUND       0U
+#define DRONE_POSHOLD_PHASE_SPINUP       1U
+#define DRONE_POSHOLD_PHASE_TAKEOFF      2U
+#define DRONE_POSHOLD_PHASE_HOVER        3U
+#define DRONE_POSHOLD_PHASE_LANDING      4U
+#define DRONE_POSHOLD_PHASE_ESTOP        5U
+
+#define DRONE_POSHOLD_CMD_TAKEOFF        1U
+#define DRONE_POSHOLD_CMD_LAND           2U
+#define DRONE_POSHOLD_CMD_ESTOP          3U
+#define DRONE_POSHOLD_CMD_CLEAR_ESTOP    4U
+#define DRONE_POSHOLD_CMD_ARM_IDLE       7U
+
 extern bool wifi_is_connected(void); 
 extern bool udp_is_connected(void); 
 
@@ -120,7 +137,13 @@ extern bool udp_send_data(uint8_t *data, uint8_t size);
 extern uint32_t udp_get_battery_voltage_mv(void);
 extern bool udp_get_alt_hold_relative_height_mm(int32_t *height_mm);
 extern bool udp_is_drone_altitude_holding(void);
+extern bool udp_is_drone_assisted_mode(void);
+extern bool udp_is_drone_airborne(void);
 extern uint8_t udp_get_drone_flight_mode(void);
+extern uint8_t udp_get_drone_poshold_phase(void);
+extern uint32_t udp_get_drone_armed_idle_ms(void);
+extern bool udp_request_poshold_cmd(uint8_t cmd);
+extern bool udp_get_status_hint(char *out_buf, size_t out_size);
 
 extern char *wifi_get_ip_address(void);
 extern bool wifi_is_valid_ipv4_address(const char *ip_address);
